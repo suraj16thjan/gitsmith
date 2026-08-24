@@ -23,6 +23,7 @@ fn to_row(tab: Tab, v: &Value, now: DateTime<Utc>) -> Row {
             let dst = s(v, "target_branch");
             vec![
                 num(v, "iid"),
+                mr_readiness(v),
                 s(v, "title"),
                 if src.is_empty() && dst.is_empty() { String::new() } else { format!("{src} → {dst}") },
                 join(v, "labels", None),
@@ -31,7 +32,12 @@ fn to_row(tab: Tab, v: &Value, now: DateTime<Utc>) -> Row {
                 updated,
             ]
         }
-        Tab::Pipelines => vec![num(v, "id"), s(v, "status"), s(v, "ref"), updated],
+        Tab::Pipelines => {
+            let dur = v.get("duration").and_then(Value::as_f64)
+                .map(|d| crate::format::duration_str(d as i64))
+                .unwrap_or_else(|| crate::format::duration_between(&s(v, "created_at"), &s(v, "updated_at")));
+            vec![num(v, "id"), s(v, "status"), s(v, "ref"), s(v, "source"), nested_str(v, "user", "username"), dur, updated]
+        }
         Tab::Runners => vec![num(v, "id"), s(v, "description"), s(v, "status")],
         Tab::Releases => vec![
             s(v, "tag_name"),
@@ -41,6 +47,7 @@ fn to_row(tab: Tab, v: &Value, now: DateTime<Utc>) -> Row {
         Tab::Tags => vec![
             s(v, "name"),
             nested_str(v, "commit", "short_id"),
+            nested_str(v, "commit", "author_name"),
             nested_str(v, "commit", "title"),
         ],
         Tab::Branches => vec![
@@ -79,6 +86,47 @@ fn to_row(tab: Tab, v: &Value, now: DateTime<Utc>) -> Row {
         Tab::Members => s(v, "username"),
     };
     Row { id, cells, web_url: s(v, "web_url"), raw: v.clone() }
+}
+
+/// Compact merge-readiness indicator for an MR row.
+/// Uses head_pipeline.status for CI, merge_status/has_conflicts for conflicts,
+/// and approved_by count for approvals.
+fn mr_readiness(v: &Value) -> String {
+    let ci = v
+        .get("head_pipeline")
+        .and_then(|p| p.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let conflicts = matches!(
+        v.get("detailed_merge_status")
+            .and_then(Value::as_str)
+            .or_else(|| v.get("merge_status").and_then(Value::as_str)),
+        Some("cannot_be_merged" | "conflict")
+    ) || v.get("has_conflicts").and_then(Value::as_bool) == Some(true);
+    let approvals = v
+        .get("approved_by")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let mut parts = String::new();
+    if conflicts {
+        parts.push('⚠');
+    } else {
+        match ci {
+            "success" | "passed" => parts.push('✓'),
+            "failed" | "canceled" | "cancelled" => parts.push('✗'),
+            "running" | "pending" | "created" => parts.push('●'),
+            _ => {}
+        }
+    }
+    if approvals > 0 {
+        if !parts.is_empty() {
+            parts.push(' ');
+        }
+        parts.push('↑');
+        parts.push_str(&approvals.to_string());
+    }
+    parts
 }
 
 /// "protected" (for coloring) when a branch is protected, else "".
@@ -273,6 +321,49 @@ fn glab_job_act_path(enc_project: &str, job_id: &str, action: crate::backend::Jo
     format!("projects/{enc_project}/jobs/{job_id}/{verb}")
 }
 
+/// Fetch pipelines via GitLab GraphQL (returns user info the REST list lacks).
+/// Returns a JSON array shaped like the REST response so `parse()` can handle it.
+fn graphql_pipelines(project: &str, page: u32) -> Result<String> {
+    let per = crate::backend::PER_PAGE;
+    let first = per * page;
+    let query = format!(
+        r#"{{ project(fullPath: "{}") {{ pipelines(first: {}) {{ nodes {{ id iid status ref source user {{ username }} duration createdAt updatedAt }} }} }} }}"#,
+        project.replace('"', r#"\""#),
+        first,
+    );
+    let out = glab_run(&["api", "graphql", "-f", &format!("query={query}")])?;
+    let gql: Value = serde_json::from_str(&out).context("invalid GraphQL JSON")?;
+    if let Some(errs) = gql.get("errors").and_then(Value::as_array) {
+        if !errs.is_empty() {
+            anyhow::bail!("GraphQL error: {}", errs[0]);
+        }
+    }
+    let nodes = gql
+        .pointer("/data/project/pipelines/nodes")
+        .and_then(Value::as_array)
+        .context("no pipeline nodes in GraphQL response")?;
+    let skip = (per * (page - 1)) as usize;
+    let page_nodes = nodes.iter().skip(skip);
+    let pipelines: Vec<Value> = page_nodes
+        .filter_map(|n| {
+            let gid = n["id"].as_str()?;
+            let id: u64 = gid.rsplit('/').next()?.parse().ok()?;
+            Some(serde_json::json!({
+                "id": id,
+                "status": n["status"].as_str().unwrap_or("").to_lowercase(),
+                "ref": n["ref"],
+                "source": n["source"].as_str().unwrap_or("").to_lowercase(),
+                "user": {"username": n["user"]["username"]},
+                "duration": n["duration"],
+                "created_at": n["createdAt"],
+                "updated_at": n["updatedAt"],
+                "web_url": ""
+            }))
+        })
+        .collect();
+    Ok(serde_json::to_string(&pipelines)?)
+}
+
 /// Add paging to a `glab` invocation: query params for raw `api` paths, flags
 /// for the list subcommands (both accept `--per-page` / `--page`).
 fn paged(mut args: Vec<String>, page: u32) -> Vec<String> {
@@ -300,12 +391,24 @@ impl Backend for GlabBackend {
         // stays on the api endpoint; `milestone list` is the one subcommand that
         // does NOT auto-resolve the repo, so it needs an explicit --project.
         // ponytail: defaults to open items; `page` walks the rest in the background.
+        if tab == Tab::Pipelines {
+            let project = current_project()?;
+            if let Ok(json) = graphql_pipelines(&project, page) {
+                return parse(Tab::Pipelines, &json, Utc::now());
+            }
+        }
         let args = match tab {
             // `--all` covers every state: an issue you want to reopen is closed,
             // and the default listing hides exactly those.
             Tab::Issues => owned(&["issue", "list", "--all", "--output", "json"]),
-            Tab::MergeRequests => owned(&["mr", "list", "--all", "--output", "json"]),
-            Tab::Pipelines => owned(&["ci", "list", "--output", "json"]),
+            Tab::MergeRequests => vec![
+                "api".into(),
+                format!("projects/{}/merge_requests?state=all", encode_project(&current_project()?)),
+            ],
+            Tab::Pipelines => vec![
+                "api".into(),
+                format!("projects/{}/pipelines", encode_project(&current_project()?)),
+            ],
             Tab::Runners => owned(&["runner", "list", "--output", "json"]),
             Tab::Releases => owned(&["release", "list", "--output", "json"]),
             Tab::Tags => vec![
@@ -440,6 +543,53 @@ impl Backend for GlabBackend {
         Ok(crate::backend::created_url(&glab_run(&argv)?))
     }
 
+    fn review_comment(
+        &self,
+        id: &str,
+        path: &str,
+        new_line: Option<u32>,
+        old_line: Option<u32>,
+        body: &str,
+        raw: &Value,
+    ) -> Result<()> {
+        let project = current_project()?;
+        let enc = encode_project(&project);
+        let diff_refs = raw.get("diff_refs").context(
+            "MR has no diff_refs — try refreshing (the MR data may have been fetched before this field was available)",
+        )?;
+        let base_sha = s(diff_refs, "base_sha");
+        let head_sha = s(diff_refs, "head_sha");
+        let start_sha = s(diff_refs, "start_sha");
+        if base_sha.is_empty() || head_sha.is_empty() || start_sha.is_empty() {
+            anyhow::bail!("incomplete diff_refs on this MR — try refreshing");
+        }
+        let endpoint = format!("projects/{enc}/merge_requests/{id}/discussions");
+        let mut args = vec![
+            "api".to_string(),
+            "--method".into(),
+            "POST".into(),
+            endpoint,
+            "-f".into(), format!("body={body}"),
+            "-f".into(), format!("position[position_type]=text"),
+            "-f".into(), format!("position[base_sha]={base_sha}"),
+            "-f".into(), format!("position[head_sha]={head_sha}"),
+            "-f".into(), format!("position[start_sha]={start_sha}"),
+            "-f".into(), format!("position[old_path]={path}"),
+            "-f".into(), format!("position[new_path]={path}"),
+        ];
+        if let Some(n) = new_line {
+            args.push("-F".into());
+            args.push(format!("position[new_line]={n}"));
+        }
+        if let Some(o) = old_line {
+            args.push("-F".into());
+            args.push(format!("position[old_line]={o}"));
+        }
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        glab_run(&argv)?;
+        Ok(())
+    }
+
     fn add_member(&self, user: &str, role: &str) -> Result<String> {
         let project = current_project()?;
         let level = crate::backend::access_level(role)
@@ -562,12 +712,34 @@ mod tests {
         let json = r#"[
           {"iid":12,"title":"Wire up parser","state":"opened","labels":[],
            "source_branch":"dev","target_branch":"main",
+           "head_pipeline":{"status":"success"},"merge_status":"can_be_merged",
            "author":{"username":"bob"},"updated_at":"2026-07-30T10:00:00Z",
            "web_url":"https://gitlab.com/o/r/-/merge_requests/12"}
         ]"#;
         let rows = parse(Tab::MergeRequests, json, now()).unwrap();
         assert_eq!(rows[0].id, "12");
-        assert_eq!(rows[0].cells, vec!["12", "Wire up parser", "dev → main", "", "opened", "bob", "2h ago"]);
+        assert_eq!(rows[0].cells, vec!["12", "✓", "Wire up parser", "dev → main", "", "opened", "bob", "2h ago"]);
+    }
+
+    #[test]
+    fn mr_readiness_indicators() {
+        let ci_pass: Value = serde_json::json!({"head_pipeline":{"status":"success"},"merge_status":"can_be_merged"});
+        assert_eq!(mr_readiness(&ci_pass), "✓");
+
+        let ci_fail: Value = serde_json::json!({"head_pipeline":{"status":"failed"}});
+        assert_eq!(mr_readiness(&ci_fail), "✗");
+
+        let running: Value = serde_json::json!({"head_pipeline":{"status":"running"}});
+        assert_eq!(mr_readiness(&running), "●");
+
+        let conflict: Value = serde_json::json!({"head_pipeline":{"status":"success"},"merge_status":"cannot_be_merged"});
+        assert_eq!(mr_readiness(&conflict), "⚠");
+
+        let approved: Value = serde_json::json!({"head_pipeline":{"status":"success"},"approved_by":[{"user":{"username":"a"}},{"user":{"username":"b"}}]});
+        assert_eq!(mr_readiness(&approved), "✓ ↑2");
+
+        let empty: Value = serde_json::json!({});
+        assert_eq!(mr_readiness(&empty), "");
     }
 
     #[test]
@@ -727,10 +899,10 @@ mod tests {
 
     #[test]
     fn parses_tags() {
-        let json = r#"[{"name":"v1.2.0","message":"rel","commit":{"short_id":"abc123","title":"bump"}}]"#;
+        let json = r#"[{"name":"v1.2.0","message":"rel","commit":{"short_id":"abc123","title":"bump","author_name":"alice"}}]"#;
         let rows = parse(Tab::Tags, json, now()).unwrap();
         assert_eq!(rows[0].id, "v1.2.0");
-        assert_eq!(rows[0].cells, vec!["v1.2.0", "abc123", "bump"]);
+        assert_eq!(rows[0].cells, vec!["v1.2.0", "abc123", "alice", "bump"]);
     }
 
     #[test]

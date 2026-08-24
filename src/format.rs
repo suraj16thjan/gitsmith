@@ -23,6 +23,29 @@ pub fn relative_time_str(iso: &str, now: DateTime<Utc>) -> String {
     }
 }
 
+pub fn duration_str(secs: i64) -> String {
+    if secs < 0 {
+        return String::new();
+    }
+    let m = secs / 60;
+    let s = secs % 60;
+    let h = m / 60;
+    let m = m % 60;
+    if h > 0 {
+        format!("{h}h {m}m")
+    } else if m > 0 {
+        format!("{m}m {s}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+pub fn duration_between(start: &str, end: &str) -> String {
+    let Ok(s) = DateTime::parse_from_rfc3339(start) else { return String::new() };
+    let Ok(e) = DateTime::parse_from_rfc3339(end) else { return String::new() };
+    duration_str((e - s).num_seconds())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -45,5 +68,23 @@ mod tests {
     fn relative_time_str_bad_input_is_empty() {
         let now = t(2026, 7, 30, 12, 0);
         assert_eq!(relative_time_str("not-a-date", now), "");
+    }
+
+    #[test]
+    fn duration_formatting() {
+        assert_eq!(duration_str(0), "0s");
+        assert_eq!(duration_str(45), "45s");
+        assert_eq!(duration_str(90), "1m 30s");
+        assert_eq!(duration_str(3661), "1h 1m");
+        assert_eq!(duration_str(-1), "");
+    }
+
+    #[test]
+    fn duration_between_iso_strings() {
+        assert_eq!(
+            duration_between("2026-07-30T09:00:00Z", "2026-07-30T09:05:30Z"),
+            "5m 30s"
+        );
+        assert_eq!(duration_between("bad", "2026-07-30T09:00:00Z"), "");
     }
 }

@@ -22,6 +22,8 @@ pub enum Msg {
     Branches { result: Result<Vec<String>, String> },
     /// Tag names for the pipeline form dropdown (merged into options alongside branches).
     Tags { result: Result<Vec<String>, String> },
+    /// An inline review comment was posted (or failed).
+    ReviewCommented { result: Result<(), String> },
 }
 
 pub fn spawn(backend: Arc<dyn Backend>, tab: Tab, page: u32, tx: Sender<Msg>) {
@@ -125,7 +127,7 @@ pub fn spawn_job_trace(backend: Arc<dyn Backend>, job_id: String, tx: Sender<Msg
 }
 
 fn stream_trace(prog: &str, args: &[String], tx: &Sender<Msg>) {
-    use std::io::{BufRead, BufReader, Read};
+    use std::io::Read;
     use std::process::{Command, Stdio};
     use std::time::Instant;
 
@@ -154,23 +156,42 @@ fn stream_trace(prog: &str, args: &[String], tx: &Sender<Msg>) {
     // Accumulate the whole trace and re-send it in full (throttled), so the log
     // parses as one document — ANSI colors and `\r` redraws stay faithful across
     // lines instead of being reset per chunk.
+    //
+    // A reader thread pushes raw byte chunks as they arrive from the pipe; the
+    // main loop uses `recv_timeout` so it can flush buffered data to the UI even
+    // when the child process pauses (e.g. `glab ci trace` polling the API).
+    // Without this, `read_line` would block and data would sit unsent.
     let mut trace = String::new();
     let mut last_send = Instant::now();
+    let mut dirty = false;
     if let Some(stdout) = child.stdout.take() {
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => break, // EOF
-                Ok(_) => {
-                    trace.push_str(&line);
-                    if last_send.elapsed() >= std::time::Duration::from_millis(250) {
-                        let _ = tx.send(Msg::JobLog { result: Ok(trace.clone()) });
-                        last_send = Instant::now();
-                    }
+        let (chunk_tx, chunk_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let mut reader = std::io::BufReader::new(stdout);
+            loop {
+                match Read::read(&mut reader, &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => { let _ = chunk_tx.send(buf[..n].to_vec()); }
                 }
-                Err(_) => break,
+            }
+        });
+        loop {
+            match chunk_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(data) => {
+                    trace.push_str(&String::from_utf8_lossy(&data));
+                    while let Ok(more) = chunk_rx.try_recv() {
+                        trace.push_str(&String::from_utf8_lossy(&more));
+                    }
+                    dirty = true;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            if dirty && last_send.elapsed() >= std::time::Duration::from_millis(250) {
+                let _ = tx.send(Msg::JobLog { result: Ok(trace.clone()) });
+                last_send = Instant::now();
+                dirty = false;
             }
         }
     }
@@ -195,6 +216,24 @@ pub fn spawn_job_act(backend: Arc<dyn Backend>, action: JobAction, job_id: Strin
     std::thread::spawn(move || {
         let result = backend.job_act(action, &job_id).map_err(|e| format!("{e:#}"));
         let _ = tx.send(Msg::JobActed { result });
+    });
+}
+
+pub fn spawn_review_comment(
+    backend: Arc<dyn Backend>,
+    id: String,
+    path: String,
+    new_line: Option<u32>,
+    old_line: Option<u32>,
+    body: String,
+    raw: serde_json::Value,
+    tx: Sender<Msg>,
+) {
+    std::thread::spawn(move || {
+        let result = backend
+            .review_comment(&id, &path, new_line, old_line, &body, &raw)
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(Msg::ReviewCommented { result });
     });
 }
 

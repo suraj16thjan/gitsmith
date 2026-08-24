@@ -26,6 +26,8 @@ pub struct DiffRow {
 pub struct ParsedDiff {
     pub rows: Vec<DiffRow>,
     pub files: usize,
+    /// Per-file (additions, deletions) counts, indexed by file order (0-based).
+    pub file_stats: Vec<(u32, u32)>,
 }
 
 impl ParsedDiff {
@@ -44,6 +46,23 @@ impl ParsedDiff {
     pub fn file_at(&self, row: usize) -> usize {
         let files = self.file_positions();
         files.iter().rposition(|(_, at)| *at <= row).unwrap_or(0)
+    }
+
+    pub fn stats_at(&self, file_idx: usize) -> (u32, u32) {
+        self.file_stats.get(file_idx).copied().unwrap_or((0, 0))
+    }
+
+    /// The file path that `row` belongs to, found by scanning backwards for
+    /// the nearest FileHeader.
+    pub fn file_path_at(&self, row: usize) -> Option<&str> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        self.rows[..=row.min(self.rows.len() - 1)]
+            .iter()
+            .rev()
+            .find(|r| r.kind == RowKind::FileHeader)
+            .map(|r| r.left.as_str())
     }
 }
 
@@ -86,10 +105,12 @@ pub fn parse(unified: &str) -> ParsedDiff {
     let mut lang = String::new();
     let mut i = 0;
     let mut in_hunk = false;
-    let mut file_headered = false; // did the current file already get a header row?
-    // Line-number counters for the current hunk, set from each `@@` header.
+    let mut file_headered = false;
     let mut old_ln = 0u32;
     let mut new_ln = 0u32;
+    let mut file_stats: Vec<(u32, u32)> = Vec::new();
+    let mut cur_add = 0u32;
+    let mut cur_del = 0u32;
 
     let row = |kind, left: &str, right: &str, lang: &str, ll, rl| DiffRow {
         kind,
@@ -103,7 +124,22 @@ pub fn parse(unified: &str) -> ParsedDiff {
     while i < lines.len() {
         let line = lines[i];
 
+        // Detect a file boundary inside a hunk: `--- a/…` + `+++ b/…` followed
+        // by a hunk header.  Without this, diffs that lack `diff --git` lines
+        // (some `glab mr diff` output) eat the second file's --- /+++ as content.
+        if in_hunk
+            && line.starts_with("--- ")
+            && i + 2 < lines.len()
+            && lines[i + 1].starts_with("+++ ")
+            && lines[i + 2].starts_with("@@")
+        {
+            in_hunk = false;
+            file_headered = false;
+        }
+
         if let Some(rest) = line.strip_prefix("diff --git ") {
+            if files > 0 { file_stats.push((cur_add, cur_del)); }
+            cur_add = 0; cur_del = 0;
             files += 1;
             let newpath = rest.split_whitespace().nth(1).unwrap_or("");
             let path = newpath.strip_prefix("b/").unwrap_or(newpath);
@@ -133,6 +169,8 @@ pub fn parse(unified: &str) -> ParsedDiff {
                 let p = line.strip_prefix("+++ ").unwrap_or("");
                 let p = p.split('\t').next().unwrap_or(p);
                 let path = p.strip_prefix("b/").unwrap_or(p);
+                if files > 0 { file_stats.push((cur_add, cur_del)); }
+                cur_add = 0; cur_del = 0;
                 files += 1;
                 lang = ext_of(path);
                 rows.push(row(RowKind::FileHeader, path, "", &lang, None, None));
@@ -168,6 +206,8 @@ pub fn parse(unified: &str) -> ParsedDiff {
                     (None, None) => {}
                 }
             }
+            cur_add += added.len() as u32;
+            cur_del += removed.len() as u32;
             old_ln += removed.len() as u32;
             new_ln += added.len() as u32;
         } else {
@@ -175,7 +215,8 @@ pub fn parse(unified: &str) -> ParsedDiff {
         }
     }
 
-    ParsedDiff { rows, files }
+    if files > 0 { file_stats.push((cur_add, cur_del)); }
+    ParsedDiff { rows, files, file_stats }
 }
 
 #[cfg(test)]
@@ -203,6 +244,39 @@ mod file_nav_tests {
         // …and from its header on, to the second
         assert_eq!(d.file_at(files[1].1), 1);
         assert_eq!(d.file_at(d.rows.len() - 1), 1);
+    }
+
+    #[test]
+    fn file_path_at_returns_the_enclosing_file() {
+        let d = two_files();
+        assert_eq!(d.file_path_at(0), Some("src/a.rs"));
+        assert_eq!(d.file_path_at(2), Some("src/a.rs")); // content row inside first file
+        let second_header = d.file_positions()[1].1;
+        assert_eq!(d.file_path_at(second_header), Some("src/b.rs"));
+        assert_eq!(d.file_path_at(d.rows.len() - 1), Some("src/b.rs"));
+    }
+
+    #[test]
+    fn file_path_at_empty_diff() {
+        let d = parse("");
+        assert_eq!(d.file_path_at(0), None);
+    }
+
+    #[test]
+    fn file_stats_counts_adds_and_deletes() {
+        let d = two_files();
+        assert_eq!(d.file_stats.len(), 2);
+        // Both files have only context lines (` one\n two\n`), no +/- lines.
+        assert_eq!(d.file_stats[0], (0, 0));
+        assert_eq!(d.file_stats[1], (0, 0));
+
+        // A diff with actual changes:
+        let d2 = parse("diff --git a/x b/x\n@@ -1,2 +1,3 @@\n ctx\n-old\n+new1\n+new2\ndiff --git a/y b/y\n@@ -1,1 +1,0 @@\n-gone\n");
+        assert_eq!(d2.file_stats.len(), 2);
+        assert_eq!(d2.file_stats[0], (2, 1)); // x: +2 -1
+        assert_eq!(d2.file_stats[1], (0, 1)); // y: +0 -1
+        assert_eq!(d2.stats_at(0), (2, 1));
+        assert_eq!(d2.stats_at(99), (0, 0)); // out of bounds
     }
 }
 
@@ -323,6 +397,31 @@ index abc..def 100644
         assert_eq!(d.rows[0].kind, RowKind::FileHeader);
         assert_eq!(d.rows[0].left, "src/app.js");
         assert_eq!(d.rows[0].lang, "js");
+    }
+
+    #[test]
+    fn multiple_files_without_diff_git_headers() {
+        let input = "\
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1 +1 @@
+-old_a
++new_a
+--- a/src/b.rs
++++ b/src/b.rs
+@@ -1 +1 @@
+-old_b
++new_b
+";
+        let d = parse(input);
+        assert_eq!(d.files, 2);
+        let files = d.file_positions();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].0, "src/a.rs");
+        assert_eq!(files[1].0, "src/b.rs");
+        // Verify the sticky header would find the right file at the second file's content
+        let second_start = files[1].1;
+        assert_eq!(d.file_path_at(second_start + 2), Some("src/b.rs"));
     }
 
     #[test]

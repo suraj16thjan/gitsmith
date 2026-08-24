@@ -8,6 +8,7 @@ pub struct Job {
     pub name: String,
     pub stage: String,
     pub status: String,
+    pub duration: String,
     /// For a bridge/trigger job: the downstream pipeline id it points to. Opening
     /// such a job drills into that pipeline's jobs rather than fetching a log.
     pub downstream: Option<String>,
@@ -26,22 +27,28 @@ pub fn parse(kind: Kind, json: &str) -> Vec<Job> {
     };
     arr.iter()
         .map(|j| match kind {
-            Kind::Glab => Job {
-                id: num(j, "id"),
-                name: s(j, "name"),
-                stage: s(j, "stage"),
-                status: s(j, "status"),
-                downstream: j
-                    .get("downstream_pipeline")
-                    .filter(|d| !d.is_null())
-                    .map(|d| num(d, "id"))
-                    .filter(|s| !s.is_empty()),
-            },
+            Kind::Glab => {
+                let dur = j.get("duration").and_then(Value::as_f64)
+                    .map(|d| crate::format::duration_str(d as i64))
+                    .unwrap_or_default();
+                Job {
+                    id: num(j, "id"),
+                    name: s(j, "name"),
+                    stage: s(j, "stage"),
+                    status: s(j, "status"),
+                    duration: dur,
+                    downstream: j
+                        .get("downstream_pipeline")
+                        .filter(|d| !d.is_null())
+                        .map(|d| num(d, "id"))
+                        .filter(|s| !s.is_empty()),
+                }
+            }
             Kind::Gh => {
-                // completed jobs carry the outcome in `conclusion`; running ones in `status`.
                 let concl = s(j, "conclusion");
                 let status = if concl.is_empty() { s(j, "status") } else { concl };
-                Job { id: num(j, "id"), name: s(j, "name"), stage: String::new(), status, downstream: None }
+                let dur = crate::format::duration_between(&s(j, "started_at"), &s(j, "completed_at"));
+                Job { id: num(j, "id"), name: s(j, "name"), stage: String::new(), status, duration: dur, downstream: None }
             }
         })
         .collect()

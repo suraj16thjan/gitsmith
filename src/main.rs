@@ -79,6 +79,31 @@ fn run(
                 Err(e) => app.flash = Some(format!("comment failed: {e:#}")),
             }
         }
+
+        if let Some(req) = app.take_diff_comment_request() {
+            ratatui::restore();
+            let backend = app.backend();
+            let tx = app.tx();
+            let posted = action::edit_comment().map(|body| body.map(|b| (b, req)));
+            *terminal = ratatui::init();
+            terminal.clear()?;
+            match posted {
+                Ok(Some((body, req))) => {
+                    fetch::spawn_review_comment(
+                        backend,
+                        req.mr_id,
+                        req.path,
+                        req.new_line,
+                        req.old_line,
+                        body,
+                        req.mr_raw,
+                        tx,
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => app.flash = Some(format!("comment failed: {e:#}")),
+            }
+        }
     }
     Ok(())
 }

@@ -115,7 +115,13 @@ fn state_color(s: &str) -> Option<Color> {
         "merged" => MAGENTA,
         "protected" => MAGENTA,
         "running" | "pending" | "created" | "in_progress" | "queued" | "locked" => YELLOW,
-        _ => return None,
+        "draft" => YELLOW,
+        _ => match s.chars().next()? {
+            '✓' => GREEN,
+            '✗' | '⚠' => RED,
+            '●' => YELLOW,
+            _ => return None,
+        },
     })
 }
 
@@ -177,8 +183,11 @@ fn context_keys(app: &App) -> Vec<(&'static str, &'static str)> {
     if app.repo_picker.is_some() {
         return vec![("type", "filter"), ("↑/↓", "move"), ("Enter", "open"), ("Esc", "close")];
     }
-    if app.log_view.is_some() {
-        return vec![("j/k", "scroll"), ("G", "follow"), ("q", "close")];
+    if let Some(lv) = &app.log_view {
+        if lv.searching {
+            return vec![("type", "search"), ("Enter", "apply"), ("Esc", "cancel")];
+        }
+        return vec![("j/k", "scroll"), ("/", "search"), ("n/N", "next/prev match"), ("G", "follow"), ("q", "close")];
     }
     if app.jobs_view.is_some() {
         return vec![("Enter", "log"), ("r", "retry"), ("d", "cancel"), ("p", "play manual"), ("q", "close")];
@@ -229,6 +238,7 @@ fn context_keys(app: &App) -> Vec<(&'static str, &'static str)> {
         _ => {}
     }
     keys.push(("f", "filter"));
+    keys.push(("y", "copy"));
     keys.push(("o", "web"));
     keys.push(("?", "help"));
     keys
@@ -829,56 +839,145 @@ fn render_jobs(f: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    let header = UiRow::new(vec![Cell::from("Job"), Cell::from("Stage"), Cell::from("Status")])
-        .style(Style::new().fg(theme().accent).add_modifier(Modifier::BOLD));
-    let rows: Vec<UiRow> = jv
-        .jobs
-        .iter()
-        .map(|j| {
-            let sc = state_color(&j.status).unwrap_or(theme().fg);
-            // Bridge/trigger jobs drill into a downstream pipeline on Enter.
-            let name = if j.downstream.is_some() { format!("{} ↳", j.name) } else { j.name.clone() };
-            UiRow::new(vec![
-                Cell::from(name),
-                Cell::from(Span::styled(j.stage.clone(), Style::new().fg(theme().fg_dim))),
-                Cell::from(Span::styled(j.status.clone(), Style::new().fg(sc))),
-            ])
-        })
-        .collect();
-    let widths = [Constraint::Percentage(50), Constraint::Percentage(20), Constraint::Percentage(30)];
+    let has_stages = jv.jobs.iter().any(|j| !j.stage.is_empty());
+    let t = theme();
+
+    let header_cells = if has_stages {
+        vec![Cell::from("Job"), Cell::from("Stage"), Cell::from("Status"), Cell::from("Duration")]
+    } else {
+        vec![Cell::from("Job"), Cell::from("Status"), Cell::from("Duration")]
+    };
+    let header = UiRow::new(header_cells)
+        .style(Style::new().fg(t.accent).add_modifier(Modifier::BOLD));
+
+    let mut rows: Vec<UiRow> = Vec::new();
+    let mut prev_stage = String::new();
+    for j in &jv.jobs {
+        if has_stages && !j.stage.is_empty() && j.stage != prev_stage {
+            let sep = UiRow::new(vec![Cell::from(Span::styled(
+                format!("── {} ──", j.stage),
+                Style::new().fg(t.accent).add_modifier(Modifier::BOLD),
+            ))]);
+            rows.push(sep);
+            prev_stage.clone_from(&j.stage);
+        }
+        let sc = state_color(&j.status).unwrap_or(t.fg);
+        let name = if j.downstream.is_some() { format!("{} ↳", j.name) } else { j.name.clone() };
+        let mut cells = vec![Cell::from(name)];
+        if has_stages {
+            cells.push(Cell::from(Span::styled(j.stage.clone(), Style::new().fg(t.fg_dim))));
+        }
+        cells.push(Cell::from(Span::styled(j.status.clone(), Style::new().fg(sc))));
+        cells.push(Cell::from(Span::styled(j.duration.clone(), Style::new().fg(t.fg_dim))));
+        rows.push(UiRow::new(cells));
+    }
+
+    let widths: Vec<Constraint> = if has_stages {
+        vec![Constraint::Percentage(36), Constraint::Percentage(18), Constraint::Percentage(26), Constraint::Percentage(20)]
+    } else {
+        vec![Constraint::Percentage(46), Constraint::Percentage(30), Constraint::Percentage(24)]
+    };
     let table = Table::new(rows, widths)
         .header(header)
         .row_highlight_style(selection())
         .highlight_symbol(selection_bar());
     let mut ts = TableState::default();
-    ts.select(Some(jv.selected));
+    // Account for stage separator rows when mapping selected job index to table row.
+    let mut table_row = 0;
+    let mut job_idx = 0;
+    prev_stage.clear();
+    for j in &jv.jobs {
+        if has_stages && !j.stage.is_empty() && j.stage != prev_stage {
+            table_row += 1; // separator
+            prev_stage.clone_from(&j.stage);
+        }
+        if job_idx == jv.selected {
+            break;
+        }
+        table_row += 1;
+        job_idx += 1;
+    }
+    ts.select(Some(table_row));
     f.render_stateful_widget(table, inner, &mut ts);
 }
 
 fn render_log(f: &mut Frame, area: Rect, app: &mut App) {
-    // Title first (immutable borrow), then record viewport height (mutable).
-    let title = {
+    let (title, search_needle, match_rows, match_label) = {
         let lv = app.log_view.as_ref().unwrap();
-        if let Some(e) = &lv.error {
+        let search_info = if lv.searching {
+            format!("  /{}▏", lv.search)
+        } else if !lv.search.is_empty() {
+            let total = lv.matches.len();
+            let cur = if total > 0 { lv.match_idx + 1 } else { 0 };
+            format!("  [{cur}/{total}] /{}", lv.search)
+        } else {
+            String::new()
+        };
+        let base = if let Some(e) = &lv.error {
             format!("{} — error: {e}", lv.title)
         } else {
             let tail = if lv.follow { "● live · G to re-follow" } else { "paused · G to follow" };
             let load = if lv.loading { " ·  refreshing…" } else { "" };
-            format!("{}  ·  {tail}{load} · j/k scroll · q close", lv.title)
-        }
+            format!("{}  ·  {tail}{load} · j/k scroll · / search · q close", lv.title)
+        };
+        let needle = if !lv.search.is_empty() { Some(lv.search.to_lowercase()) } else { None };
+        let match_set: std::collections::HashSet<usize> = lv.matches.iter().copied().collect();
+        let ml = if !lv.matches.is_empty() { Some((lv.match_idx, lv.matches.clone())) } else { None };
+        (format!("{base}{search_info}"), needle, match_set, ml)
     };
     let inner = overlay_frame(f, area, &title, theme().accent);
 
     let lv = app.log_view.as_mut().unwrap();
     lv.viewport_h = inner.height;
-    // Follow mode pins the newest lines to the bottom (like GitLab's live trace).
     let offset = if lv.follow {
         (lv.rows.len() as u16).saturating_sub(inner.height)
     } else {
         lv.scroll
     };
-    let lines: Vec<Line> = lv.rows.iter().map(|spans| log_line(spans)).collect();
+    let lines: Vec<Line> = lv.rows.iter().enumerate().map(|(i, spans)| {
+        let mut line = log_line(spans);
+        if match_rows.contains(&i) {
+            let is_current = match_label.as_ref().is_some_and(|(idx, m)| m.get(*idx) == Some(&i));
+            let bg = if is_current { theme().accent } else { theme().bg_sel };
+            if let Some(needle) = &search_needle {
+                line = highlight_search_line(spans, needle, bg, is_current);
+            } else {
+                for span in &mut line.spans {
+                    span.style = span.style.bg(bg);
+                }
+            }
+        }
+        line
+    }).collect();
     f.render_widget(Paragraph::new(lines).scroll((offset, 0)), inner);
+}
+
+fn highlight_search_line(spans: &[(Color, String)], needle: &str, line_bg: Color, is_current: bool) -> Line<'static> {
+    let t = theme();
+    let match_fg = if is_current { t.bg } else { t.fg_bright };
+    let match_bg = if is_current { t.accent } else { YELLOW };
+    let mut out = Vec::new();
+    for (color, text) in spans {
+        let fg = if *color == Color::Reset { t.fg } else { *color };
+        let lower = text.to_lowercase();
+        let mut start = 0;
+        while let Some(pos) = lower[start..].find(needle) {
+            let abs = start + pos;
+            if abs > start {
+                out.push(Span::styled(text[start..abs].to_string(), Style::new().fg(fg).bg(line_bg)));
+            }
+            let end = abs + needle.len();
+            out.push(Span::styled(
+                text[abs..end].to_string(),
+                Style::new().fg(match_fg).bg(match_bg).add_modifier(Modifier::BOLD),
+            ));
+            start = end;
+        }
+        if start < text.len() {
+            out.push(Span::styled(text[start..].to_string(), Style::new().fg(fg).bg(line_bg)));
+        }
+    }
+    Line::from(out)
 }
 
 /// One line of job log. Output the CI colored itself is passed through as-is;
@@ -1003,7 +1102,13 @@ fn render_diff(f: &mut Frame, area: Rect, app: &App) {
     } else if let Some(e) = &dv.error {
         format!("{} — error: {e}", dv.title)
     } else {
-        format!("{}  ·  {} files  ·  j/k scroll · [ ] file · a/M/c act · q close", dv.title, dv.parsed.files)
+        let (ta, td): (u32, u32) = dv.parsed.file_stats.iter().fold((0, 0), |(a, d), (fa, fd)| (a + fa, d + fd));
+        let stat = if ta > 0 || td > 0 { format!(" (+{ta} -{td})") } else { String::new() };
+        if dv.mr_id.is_empty() {
+            format!("{}  ·  {} files{stat}  ·  j/k scroll · [ ] file · q close", dv.title, dv.parsed.files)
+        } else {
+            format!("{}  ·  {} files{stat}  ·  j/k scroll · [ ] file · C comment · a/M/c act · q close", dv.title, dv.parsed.files)
+        }
     };
     let body = overlay_frame(f, area, &title, theme().accent);
     let rows = &dv.parsed.rows;
@@ -1015,9 +1120,10 @@ fn render_diff(f: &mut Frame, area: Rect, app: &App) {
     // A file list down the side, like the web diff: every file in the change,
     // with the one you're reading marked — and it follows the scroll.
     let files = dv.parsed.file_positions();
+    let current_file_idx = dv.parsed.file_at(start);
     let body = if files.len() > 1 && body.width >= 80 {
         let cols = Layout::horizontal([Constraint::Length(26), Constraint::Min(0)]).split(body);
-        render_diff_files(f, cols[0], &files, dv.parsed.file_at(start));
+        render_diff_files(f, cols[0], &files, &dv.parsed.file_stats, current_file_idx);
         cols[1]
     } else {
         body
@@ -1033,25 +1139,26 @@ fn render_diff(f: &mut Frame, area: Rect, app: &App) {
         (None, body)
     };
     if let (Some(sa), Some(cf)) = (sticky, current_file) {
-        f.render_widget(Paragraph::new(file_bar(&cf.left)), sa);
+        f.render_widget(Paragraph::new(file_bar(&cf.left, Some(dv.parsed.stats_at(current_file_idx)))), sa);
     }
 
     let side_by_side = body.width >= 100; // ponytail: collapse to one column when narrow
     // Don't redraw the current file's own header in the content — it's the sticky bar.
     let content_start = if rows[start].kind == RowKind::FileHeader { start + 1 } else { start };
-    let visible = rows.iter().skip(content_start).take(body.height as usize);
+    let visible = rows.iter().enumerate().skip(content_start).take(body.height as usize);
+    let cursor_idx = dv.cursor as usize;
+    let has_mr = !dv.mr_id.is_empty();
 
     let hl = crate::highlight::shared();
     let mut left_lines: Vec<Line> = Vec::new();
     let mut right_lines: Vec<Line> = Vec::new();
     let mut uni_lines: Vec<Line> = Vec::new();
 
-    for r in visible {
+    for (idx, r) in visible {
+        let is_cursor = has_mr && idx == cursor_idx;
         match r.kind {
             RowKind::FileHeader => {
-                // A prominent full-width file bar (accent background) so the current
-                // file stays identifiable as you scroll through a multi-file diff.
-                let l = file_bar(&r.left);
+                let l = file_bar(&r.left, Some(dv.parsed.stats_at(dv.parsed.file_at(idx))));
                 if side_by_side {
                     left_lines.push(l.clone());
                     right_lines.push(l);
@@ -1075,14 +1182,15 @@ fn render_diff(f: &mut Frame, area: Rect, app: &App) {
                     RowKind::Added => (None, Some(theme().add_bg)),
                     _ => (None, None),
                 };
+                let cursor_bg = if is_cursor { Some(theme().bg_sel) } else { None };
+                let lbg = cursor_bg.or(lbg);
+                let rbg = cursor_bg.or(rbg);
                 if side_by_side {
                     left_lines.push(hl_line(hl, &r.lang, &r.left, lbg, r.lnum_left));
                     right_lines.push(hl_line(hl, &r.lang, &r.right, rbg, r.lnum_right));
                 } else {
-                    // unified: removed then added; context once. Gutter shows the
-                    // line's own side number (old for removed, new for added/context).
                     match r.kind {
-                        RowKind::Context => uni_lines.push(hl_line(hl, &r.lang, &r.left, None, r.lnum_right)),
+                        RowKind::Context => uni_lines.push(hl_line(hl, &r.lang, &r.left, cursor_bg, r.lnum_right)),
                         RowKind::Change => {
                             uni_lines.push(hl_line(hl, &r.lang, &format!("- {}", r.left), lbg, r.lnum_left));
                             uni_lines.push(hl_line(hl, &r.lang, &format!("+ {}", r.right), rbg, r.lnum_right));
@@ -1106,10 +1214,9 @@ fn render_diff(f: &mut Frame, area: Rect, app: &App) {
 }
 
 /// The diff's file list: every changed file, the one being read highlighted.
-fn render_diff_files(f: &mut Frame, area: Rect, files: &[(&str, usize)], current: usize) {
+fn render_diff_files(f: &mut Frame, area: Rect, files: &[(&str, usize)], file_stats: &[(u32, u32)], current: usize) {
     let t = theme();
     let width = area.width.saturating_sub(3) as usize;
-    // Keep the current file on screen when a change touches more files than fit.
     let rows_visible = area.height.saturating_sub(1) as usize;
     let start = current.saturating_sub(rows_visible.saturating_sub(1));
     let mut lines: Vec<Line> = vec![Line::from(Span::styled(
@@ -1118,16 +1225,33 @@ fn render_diff_files(f: &mut Frame, area: Rect, files: &[(&str, usize)], current
     ))];
     for (i, (path, _)) in files.iter().enumerate().skip(start).take(rows_visible) {
         let name = path.rsplit('/').next().unwrap_or(path);
-        let shown = fit_tail(name, width);
-        let style = if i == current {
+        let (add, del) = file_stats.get(i).copied().unwrap_or((0, 0));
+        let stat_str = if add > 0 || del > 0 {
+            let mut s = String::new();
+            if add > 0 { s.push_str(&format!("+{add}")); }
+            if add > 0 && del > 0 { s.push(' '); }
+            if del > 0 { s.push_str(&format!("-{del}")); }
+            s
+        } else {
+            String::new()
+        };
+        let name_budget = width.saturating_sub(if stat_str.is_empty() { 0 } else { stat_str.len() + 1 });
+        let shown = fit_tail(name, name_budget);
+        let is_cur = i == current;
+        let style = if is_cur {
             Style::new().fg(t.accent).bg(t.bg_sel).add_modifier(Modifier::BOLD)
         } else {
             Style::new().fg(t.fg_dim)
         };
-        lines.push(Line::from(vec![
-            Span::styled(if i == current { "▍ " } else { "  " }, Style::new().fg(t.accent)),
+        let mut spans = vec![
+            Span::styled(if is_cur { "▍ " } else { "  " }, Style::new().fg(t.accent)),
             Span::styled(shown, style),
-        ]));
+        ];
+        if !stat_str.is_empty() {
+            spans.push(Span::styled(" ", Style::new()));
+            spans.push(Span::styled(stat_str, Style::new().fg(t.fg_dim)));
+        }
+        lines.push(Line::from(spans));
     }
     if files.len() > start + rows_visible {
         lines.push(Line::from(Span::styled(
@@ -1138,12 +1262,27 @@ fn render_diff_files(f: &mut Frame, area: Rect, files: &[(&str, usize)], current
     f.render_widget(Paragraph::new(lines), area);
 }
 
-/// A prominent full-width file bar (`📄 path`) for the diff viewer.
-fn file_bar(path: &str) -> Line<'static> {
-    Line::from(Span::styled(
+/// A prominent full-width file bar (`📄 path  +X -Y`) for the diff viewer.
+fn file_bar(path: &str, stats: Option<(u32, u32)>) -> Line<'static> {
+    let t = theme();
+    let mut spans = vec![Span::styled(
         format!(" 📄 {path} "),
-        Style::new().fg(theme().bg).bg(theme().accent).add_modifier(Modifier::BOLD),
-    ))
+        Style::new().fg(t.bg).bg(t.accent).add_modifier(Modifier::BOLD),
+    )];
+    if let Some((add, del)) = stats {
+        if add > 0 || del > 0 {
+            spans.push(Span::styled(" ", Style::new().bg(t.accent)));
+            if add > 0 {
+                spans.push(Span::styled(format!("+{add}"), Style::new().fg(GREEN).bg(t.accent).add_modifier(Modifier::BOLD)));
+                spans.push(Span::styled(" ", Style::new().bg(t.accent)));
+            }
+            if del > 0 {
+                spans.push(Span::styled(format!("-{del}"), Style::new().fg(RED).bg(t.accent).add_modifier(Modifier::BOLD)));
+                spans.push(Span::styled(" ", Style::new().bg(t.accent)));
+            }
+        }
+    }
+    Line::from(spans)
 }
 
 /// A right-aligned line-number gutter span (dim); blank when there's no number
@@ -1223,7 +1362,9 @@ fn render_help(f: &mut Frame, area: Rect, app: &App) {
             &[
                 ("v", "side-by-side diff (MRs/PRs)"),
                 ("f  /", "filter this tab — each tab keeps its own query"),
+                ("/ n N", "search in job log, next/prev match"),
                 ("o", "open the selected item in the browser"),
+                ("y", "copy the selected item's URL to clipboard"),
                 ("x", "commands gitsmith has run, with ✓/✗"),
                 ("R", "refresh the current tab"),
             ],
@@ -1233,6 +1374,7 @@ fn render_help(f: &mut Frame, area: Rect, app: &App) {
             &[
                 ("n", "new MR/PR, issue, member, pipeline, or tag — on those tabs"),
                 ("a  M  c", "approve · merge · close (MRs/PRs)"),
+                ("C", "inline review comment on a diff line (MRs/PRs diff view)"),
                 ("c  O  C", "close · reopen · comment (Issues)"),
                 ("r  d  p", "retry · cancel · play manual (Pipelines, and jobs inside one)"),
                 ("y  n", "confirm / cancel the [y/n] prompt"),
@@ -1502,8 +1644,11 @@ mod tests {
             title: "MR !1 diff".into(),
             parsed,
             scroll: 0,
+            cursor: 0,
             loading: false,
             error: None,
+            mr_id: String::new(),
+            mr_raw: serde_json::Value::Null,
         });
         let mut terminal = Terminal::new(TestBackend::new(110, 16)).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
@@ -1639,8 +1784,11 @@ mod tests {
             title: "MR !12 diff".into(),
             parsed: crate::diff::parse("diff --git a/src/main.rs b/src/main.rs\n@@ -1 +1 @@\n-old_line\n+new_line\n"),
             scroll: 0,
+            cursor: 0,
             loading: false,
             error: None,
+            mr_id: String::new(),
+            mr_raw: serde_json::Value::Null,
         });
         let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
@@ -1662,8 +1810,11 @@ mod tests {
             title: "commit x".into(),
             parsed: crate::diff::parse(&diff),
             scroll: 5, // scrolled well past the file-header row
+            cursor: 5,
             loading: false,
             error: None,
+            mr_id: String::new(),
+            mr_raw: serde_json::Value::Null,
         });
         let mut terminal = Terminal::new(TestBackend::new(120, 10)).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
@@ -1680,8 +1831,11 @@ mod tests {
             title: "MR !9 diff".into(),
             parsed: crate::diff::parse("diff --git a/a.rs b/a.rs\n@@ -41,2 +41,2 @@\n ctx\n-was\n+now\n"),
             scroll: 0,
+            cursor: 0,
             loading: false,
             error: None,
+            mr_id: String::new(),
+            mr_raw: serde_json::Value::Null,
         });
         let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
@@ -1727,7 +1881,7 @@ mod tests {
         app.jobs_view = Some(crate::app::JobsView {
             title: "Pipeline #5 · running".into(),
             pipeline_id: "5".into(),
-            jobs: vec![crate::jobs::Job { id: "11".into(), name: "build".into(), stage: "b".into(), status: "success".into(), downstream: None }],
+            jobs: vec![crate::jobs::Job { id: "11".into(), name: "build".into(), stage: "b".into(), status: "success".into(), duration: "1m 5s".into(), downstream: None }],
             selected: 0,
             loading: false,
             error: None,
@@ -1755,6 +1909,11 @@ mod tests {
             error: None,
             last_fetch: std::time::Instant::now(),
             viewport_h: 0,
+            stream_done: false,
+            search: String::new(),
+            searching: false,
+            matches: vec![],
+            match_idx: 0,
         });
         let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();

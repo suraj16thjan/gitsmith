@@ -23,6 +23,7 @@ fn to_row(tab: Tab, v: &Value, now: DateTime<Utc>) -> Row {
             let dst = nested_str(v, "base", "ref");
             vec![
                 num(v, "number"),
+                pr_readiness(v),
                 s(v, "title"),
                 if src.is_empty() && dst.is_empty() { String::new() } else { format!("{src} → {dst}") },
                 join(v, "labels", Some("name")),
@@ -31,7 +32,10 @@ fn to_row(tab: Tab, v: &Value, now: DateTime<Utc>) -> Row {
                 updated,
             ]
         }
-        Tab::Pipelines => vec![num(v, "id"), s(v, "status"), s(v, "head_branch"), updated],
+        Tab::Pipelines => {
+            let dur = crate::format::duration_between(&s(v, "run_started_at"), &s(v, "updated_at"));
+            vec![num(v, "id"), s(v, "status"), s(v, "head_branch"), s(v, "event"), nested_str(v, "actor", "login"), dur, updated]
+        }
         Tab::Runners => vec![num(v, "id"), s(v, "name"), s(v, "status")],
         Tab::Releases => vec![
             s(v, "tag_name"),
@@ -41,6 +45,7 @@ fn to_row(tab: Tab, v: &Value, now: DateTime<Utc>) -> Row {
         Tab::Tags => vec![
             s(v, "name"),
             nested_str(v, "commit", "sha").chars().take(8).collect(),
+            String::new(),
             String::new(),
         ],
         Tab::Branches => vec![
@@ -91,6 +96,17 @@ fn gh_role(v: &Value) -> String {
         }
     }
     "read".to_string()
+}
+
+/// Compact merge-readiness indicator for a PR row.
+/// The GitHub PR list API is sparse — only `draft` is available without
+/// per-PR detail calls.
+fn pr_readiness(v: &Value) -> String {
+    if v.get("draft").and_then(Value::as_bool) == Some(true) {
+        "draft".into()
+    } else {
+        String::new()
+    }
 }
 
 /// "protected" (for coloring) when a branch is protected, else "".
@@ -305,6 +321,40 @@ impl Backend for GhBackend {
         Ok(crate::backend::created_url(&out))
     }
 
+    fn review_comment(
+        &self,
+        id: &str,
+        path: &str,
+        new_line: Option<u32>,
+        old_line: Option<u32>,
+        body: &str,
+        raw: &Value,
+    ) -> Result<()> {
+        let commit_id = nested_str(raw, "head", "sha");
+        if commit_id.is_empty() {
+            anyhow::bail!("cannot determine the PR's head commit — try refreshing");
+        }
+        let (line, side) = if let Some(n) = new_line {
+            (n, "RIGHT")
+        } else if let Some(o) = old_line {
+            (o, "LEFT")
+        } else {
+            anyhow::bail!("no line number for this diff row");
+        };
+        let endpoint = format!("repos/{{owner}}/{{repo}}/pulls/{id}/comments");
+        let args = owned(&[
+            "api", "--method", "POST", &endpoint,
+            "-f", &format!("body={body}"),
+            "-f", &format!("commit_id={commit_id}"),
+            "-f", &format!("path={path}"),
+            "-F", &format!("line={line}"),
+            "-f", &format!("side={side}"),
+        ]);
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        crate::backend::run("gh", &argv)?;
+        Ok(())
+    }
+
     fn add_member(&self, user: &str, role: &str) -> Result<String> {
         // GitHub invites by username directly; the role is its permission name.
         let path = format!("repos/{{owner}}/{{repo}}/collaborators/{user}");
@@ -505,7 +555,7 @@ mod tests {
         ]"#;
         let rows = parse(Tab::MergeRequests, json, now()).unwrap();
         assert_eq!(rows[0].id, "42");
-        assert_eq!(rows[0].cells, vec!["42", "Add feature", "dev → main", "enhancement, p1", "open", "bob", "30m ago"]);
+        assert_eq!(rows[0].cells, vec!["42", "", "Add feature", "dev → main", "enhancement, p1", "open", "bob", "30m ago"]);
         assert_eq!(rows[0].web_url, "https://github.com/o/r/pull/42");
         // raw JSON is retained for the detail view
         assert_eq!(rows[0].raw["title"], "Add feature");
@@ -518,7 +568,7 @@ mod tests {
            "html_url":"https://github.com/o/r/actions/runs/9"}
         ]}"#;
         let rows = parse(Tab::Pipelines, json, now()).unwrap();
-        assert_eq!(rows[0].cells, vec!["9", "completed", "main", "3h ago"]);
+        assert_eq!(rows[0].cells, vec!["9", "completed", "main", "", "", "", "3h ago"]);
     }
 
     #[test]
@@ -551,7 +601,7 @@ mod tests {
         let json = r#"[{"name":"v1.2.0","commit":{"sha":"abcdef1234567890"}}]"#;
         let rows = parse(Tab::Tags, json, now()).unwrap();
         assert_eq!(rows[0].id, "v1.2.0");
-        assert_eq!(rows[0].cells, vec!["v1.2.0", "abcdef12", ""]);
+        assert_eq!(rows[0].cells, vec!["v1.2.0", "abcdef12", "", ""]);
     }
 
     #[test]

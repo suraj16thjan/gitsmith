@@ -54,11 +54,11 @@ impl Tab {
     pub fn weights(&self) -> &'static [u16] {
         match self {
             Tab::Issues => &[5, 34, 18, 10, 13, 12],
-            Tab::MergeRequests => &[4, 23, 15, 15, 9, 10, 12],
-            Tab::Pipelines => &[6, 14, 40, 14],
+            Tab::MergeRequests => &[4, 4, 21, 14, 14, 8, 10, 12],
+            Tab::Pipelines => &[5, 10, 22, 10, 12, 10, 14],
             Tab::Runners => &[8, 50, 14],
             Tab::Releases => &[20, 40, 16],
-            Tab::Tags => &[22, 12, 45],
+            Tab::Tags => &[20, 10, 15, 40],
             Tab::Branches => &[32, 20, 12, 12],
             Tab::Commits => &[10, 45, 18, 14],
             Tab::Todos => &[24, 50, 14],
@@ -70,11 +70,11 @@ impl Tab {
     pub fn headers(&self) -> &'static [&'static str] {
         match self {
             Tab::Issues => &["#", "Title", "Labels", "State", "Author", "Updated"],
-            Tab::MergeRequests => &["#", "Title", "Branch", "Labels", "State", "Author", "Updated"],
-            Tab::Pipelines => &["#", "Status", "Ref", "Updated"],
+            Tab::MergeRequests => &["#", "CI", "Title", "Branch", "Labels", "State", "Author", "Updated"],
+            Tab::Pipelines => &["#", "Status", "Ref", "Source", "User", "Duration", "Updated"],
             Tab::Runners => &["ID", "Description", "Status"],
             Tab::Releases => &["Tag", "Name", "Published"],
-            Tab::Tags => &["Tag", "Commit", "Message"],
+            Tab::Tags => &["Tag", "Commit", "Author", "Message"],
             Tab::Branches => &["Branch", "Owner", "Protected", "Commit"],
             Tab::Commits => &["SHA", "Message", "Author", "When"],
             Tab::Todos => &["Project", "Title", "Updated"],
@@ -437,6 +437,21 @@ pub trait Backend: Send + Sync {
     /// which is the new MR's URL.
     fn create_mr(&self, _mr: &NewMr) -> anyhow::Result<String> {
         anyhow::bail!("creating merge requests is not supported by this backend")
+    }
+
+    /// Post an inline review comment on a diff line of an MR/PR. `path` is the
+    /// file, `new_line` / `old_line` the line numbers, and `raw` carries whatever
+    /// host-specific refs the API needs (diff_refs on GitLab, head SHA on GitHub).
+    fn review_comment(
+        &self,
+        _id: &str,
+        _path: &str,
+        _new_line: Option<u32>,
+        _old_line: Option<u32>,
+        _body: &str,
+        _raw: &serde_json::Value,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("review comments are not supported by this backend")
     }
 
     /// Grant `user` the named `role` on the current repo.
@@ -1265,12 +1280,12 @@ github.com
         assert_eq!(Tab::Commits.headers().len(), 4);
         assert_eq!(Tab::Issues.title(), "Issues");
         assert_eq!(Tab::Issues.headers().len(), 6);
-        assert_eq!(Tab::MergeRequests.headers().len(), 7);
-        assert_eq!(Tab::Pipelines.headers().len(), 4);
+        assert_eq!(Tab::MergeRequests.headers().len(), 8);
+        assert_eq!(Tab::Pipelines.headers().len(), 7);
         assert_eq!(Tab::Runners.headers().len(), 3);
         assert_eq!(Tab::Releases.headers().len(), 3);
         assert_eq!(Tab::Tags.title(), "Tags");
-        assert_eq!(Tab::Tags.headers().len(), 3);
+        assert_eq!(Tab::Tags.headers().len(), 4);
         assert_eq!(Tab::Todos.headers().len(), 3);
         assert_eq!(Tab::Milestones.headers().len(), 3);
     }

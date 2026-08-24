@@ -26,8 +26,15 @@ pub struct DiffView {
     pub title: String,
     pub parsed: crate::diff::ParsedDiff,
     pub scroll: u16,
+    /// Line cursor within the diff — the row a review comment targets.
+    /// Moves with j/k but can diverge from scroll when the viewport shows many lines.
+    pub cursor: u16,
     pub loading: bool,
     pub error: Option<String>,
+    /// The MR/PR id (iid on GitLab, number on GitHub) for posting review comments.
+    pub mr_id: String,
+    /// The MR/PR's raw JSON, carrying diff_refs (GitLab) or head.sha (GitHub).
+    pub mr_raw: serde_json::Value,
 }
 
 pub struct DetailView {
@@ -62,6 +69,17 @@ pub struct LogView {
     /// Last rendered content height, so leaving follow mode starts from the
     /// bottom-of-viewport line rather than jumping.
     pub viewport_h: u16,
+    /// The streaming command (`glab ci trace`) has exited. Once true, `tick_log`
+    /// falls back to one-shot polling so logs keep updating for running jobs.
+    pub stream_done: bool,
+    /// Search state: the pattern being typed or applied.
+    pub search: String,
+    /// Whether the search input is actively being typed (/ mode).
+    pub searching: bool,
+    /// Row indices that contain the search pattern.
+    pub matches: Vec<usize>,
+    /// Index into `matches` for the current highlighted match.
+    pub match_idx: usize,
 }
 
 pub struct RepoPicker {
@@ -220,6 +238,15 @@ pub struct PendingAction {
     pub label: String,
 }
 
+/// All the info needed to post an inline review comment after $EDITOR returns.
+pub struct DiffCommentRequest {
+    pub mr_id: String,
+    pub mr_raw: serde_json::Value,
+    pub path: String,
+    pub new_line: Option<u32>,
+    pub old_line: Option<u32>,
+}
+
 pub struct App {
     /// Index into `Tab::ALL` (and into `tabs`) — not a display position, so the
     /// tab bar can be reordered without touching any per-tab state.
@@ -257,6 +284,7 @@ pub struct App {
     theme_idx: usize,
     repos_cache: Vec<String>,
     comment_request: Option<String>,
+    diff_comment_request: Option<DiffCommentRequest>,
     repo: String,
     kind: Kind,
     backend: Arc<dyn Backend>,
@@ -309,6 +337,7 @@ impl App {
             theme_idx: 0,
             repos_cache: Vec::new(),
             comment_request: None,
+            diff_comment_request: None,
             repo,
             kind,
             backend,
@@ -926,6 +955,7 @@ impl App {
             Msg::JobLogDone => {
                 if let Some(lv) = self.log_view.as_mut() {
                     lv.loading = false;
+                    lv.stream_done = true;
                 }
             }
             Msg::JobActed { result } => match result {
@@ -1024,6 +1054,10 @@ impl App {
                     _ => {}
                 }
             }
+            Msg::ReviewCommented { result } => match result {
+                Ok(()) => self.flash = Some("review comment posted".into()),
+                Err(e) => self.flash = Some(format!("review comment failed: {e}")),
+            },
             Msg::Repos { result } => match result {
                 Ok(repos) => {
                     self.repos_cache = repos.clone(); // cache for instant future opens
@@ -1087,6 +1121,14 @@ impl App {
 
     pub fn take_comment_request(&mut self) -> Option<String> {
         self.comment_request.take()
+    }
+
+    pub fn take_diff_comment_request(&mut self) -> Option<DiffCommentRequest> {
+        self.diff_comment_request.take()
+    }
+
+    pub fn tx(&self) -> Sender<Msg> {
+        self.tx.clone()
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
@@ -1256,6 +1298,7 @@ impl App {
                 self.tab_manager = Some(cur);
             }
             KeyCode::Enter => self.open_detail(),
+            KeyCode::Char('y') => self.yank_selected(),
             KeyCode::Char(c) => self.handle_action_key(c),
             _ => {}
         }
@@ -1294,16 +1337,25 @@ impl App {
             self.flash = Some("diff: available on the MRs tab".into());
             return;
         }
-        let Some(id) = self.selected_row().map(|r| r.id.clone()).filter(|s| !s.is_empty()) else {
+        let Some(row) = self.selected_row() else {
             self.flash = Some("no row selected".into());
             return;
         };
+        let id = row.id.clone();
+        let mr_raw = row.raw.clone();
+        if id.is_empty() {
+            self.flash = Some("no row selected".into());
+            return;
+        }
         self.diff = Some(DiffView {
             title: format!("MR !{id} diff"),
             parsed: crate::diff::ParsedDiff::default(),
             scroll: 0,
+            cursor: 0,
             loading: true,
             error: None,
+            mr_id: id.clone(),
+            mr_raw,
         });
         fetch::spawn_diff(self.backend.clone(), tab, id, self.tx.clone());
     }
@@ -1393,8 +1445,11 @@ impl App {
             title: format!("commit {short}"),
             parsed: crate::diff::ParsedDiff::default(),
             scroll: 0,
+            cursor: 0,
             loading: true,
             error: None,
+            mr_id: String::new(),
+            mr_raw: serde_json::Value::Null,
         });
         fetch::spawn_commit_diff(self.backend.clone(), id, self.tx.clone());
     }
@@ -1437,6 +1492,11 @@ impl App {
             error: None,
             last_fetch: std::time::Instant::now(),
             viewport_h: 0,
+            stream_done: false,
+            search: String::new(),
+            searching: false,
+            matches: vec![],
+            match_idx: 0,
         });
         fetch::spawn_job_trace(self.backend.clone(), job_id, self.tx.clone());
     }
@@ -1449,15 +1509,15 @@ impl App {
     }
 
     fn tick_log(&mut self) {
-        // GitLab streams its trace (`glab ci trace`) so there's nothing to poll;
-        // only GitHub's one-shot log needs re-fetching while the run is live.
-        if self.kind != Kind::Gh {
-            return;
-        }
+        // While a streaming command (`glab ci trace`) is running, it pushes
+        // updates itself — no polling needed.  Once the stream exits
+        // (`stream_done`), or for backends without streaming (GitHub), poll the
+        // one-shot job-log API so a running job's output stays current.
         let due = self.log_view.as_ref().is_some_and(|lv| {
             lv.follow
                 && lv.error.is_none()
                 && !lv.loading
+                && lv.stream_done
                 && lv.last_fetch.elapsed() >= std::time::Duration::from_millis(1500)
         });
         if due {
@@ -1545,13 +1605,66 @@ impl App {
     fn handle_log_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let Some(lv) = self.log_view.as_mut() else { return };
+
+        // Search input mode: typing builds the pattern; Enter/Esc exits.
+        if lv.searching {
+            match key.code {
+                KeyCode::Esc => {
+                    lv.searching = false;
+                    lv.search.clear();
+                    lv.matches.clear();
+                    lv.match_idx = 0;
+                }
+                KeyCode::Enter => {
+                    lv.searching = false;
+                    if !lv.search.is_empty() {
+                        Self::recompute_log_matches(lv);
+                        if let Some(&row) = lv.matches.first() {
+                            lv.follow = false;
+                            lv.scroll = row as u16;
+                        }
+                    }
+                }
+                KeyCode::Backspace => { lv.search.pop(); Self::recompute_log_matches(lv); }
+                KeyCode::Char(c) => { lv.search.push(c); Self::recompute_log_matches(lv); }
+                _ => {}
+            }
+            return;
+        }
+
         let max = lv.rows.len().saturating_sub(1) as u16;
-        // Any manual scroll leaves follow mode, seeded from the current bottom view
-        // so it doesn't jump. `G` re-follows (and resumes live polling).
         let bottom = (lv.rows.len() as u16).saturating_sub(lv.viewport_h);
         let base = if lv.follow { bottom } else { lv.scroll };
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.log_view = None,
+            KeyCode::Esc | KeyCode::Char('q') => {
+                if !lv.search.is_empty() {
+                    lv.search.clear();
+                    lv.matches.clear();
+                    lv.match_idx = 0;
+                } else {
+                    self.log_view = None;
+                }
+            }
+            KeyCode::Char('/') => {
+                lv.searching = true;
+                lv.search.clear();
+                lv.matches.clear();
+                lv.match_idx = 0;
+            }
+            KeyCode::Char('n') => {
+                if !lv.matches.is_empty() {
+                    lv.match_idx = (lv.match_idx + 1) % lv.matches.len();
+                    lv.follow = false;
+                    lv.scroll = lv.matches[lv.match_idx] as u16;
+                }
+            }
+            KeyCode::Char('N') => {
+                if !lv.matches.is_empty() {
+                    lv.match_idx = if lv.match_idx == 0 { lv.matches.len() - 1 } else { lv.match_idx - 1 };
+                    lv.follow = false;
+                    lv.scroll = lv.matches[lv.match_idx] as u16;
+                }
+            }
             KeyCode::Char('G') => {
                 lv.follow = true;
             }
@@ -1587,42 +1700,85 @@ impl App {
         }
     }
 
+    fn recompute_log_matches(lv: &mut LogView) {
+        lv.matches.clear();
+        lv.match_idx = 0;
+        if lv.search.is_empty() { return; }
+        let needle = lv.search.to_lowercase();
+        for (i, spans) in lv.rows.iter().enumerate() {
+            let text: String = spans.iter().map(|(_, s)| s.as_str()).collect();
+            if text.to_lowercase().contains(&needle) {
+                lv.matches.push(i);
+            }
+        }
+    }
+
     fn handle_diff_key(&mut self, key: KeyEvent) {
         // The diff only opens on MRs, so a/M/c approve/merge/close here too.
         if let KeyCode::Char(c @ ('a' | 'M' | 'c')) = key.code {
             self.handle_action_key(c);
             return;
         }
+        // `C` posts an inline review comment on the cursor line.
+        if key.code == KeyCode::Char('C') {
+            self.start_diff_comment();
+            return;
+        }
         let Some(dv) = self.diff.as_mut() else { return };
         let max = dv.parsed.rows.len().saturating_sub(1) as u16;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        // ponytail: fixed page/half-page sizes; renderer doesn't report its height back.
+        macro_rules! go { ($v:expr) => {{ let v = $v; dv.scroll = v; dv.cursor = v; }} }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.diff = None,
-            KeyCode::Char('j') | KeyCode::Down => dv.scroll = (dv.scroll + 1).min(max),
-            KeyCode::Char('k') | KeyCode::Up => dv.scroll = dv.scroll.saturating_sub(1),
-            KeyCode::Char('d') if ctrl => dv.scroll = (dv.scroll + 10).min(max),
-            KeyCode::Char('u') if ctrl => dv.scroll = dv.scroll.saturating_sub(10),
-            KeyCode::PageDown => dv.scroll = (dv.scroll + 20).min(max),
-            KeyCode::PageUp => dv.scroll = dv.scroll.saturating_sub(20),
-            KeyCode::Char('g') => dv.scroll = 0,
-            KeyCode::Char('G') => dv.scroll = max,
+            KeyCode::Char('j') | KeyCode::Down => go!((dv.scroll + 1).min(max)),
+            KeyCode::Char('k') | KeyCode::Up => go!(dv.scroll.saturating_sub(1)),
+            KeyCode::Char('d') if ctrl => go!((dv.scroll + 10).min(max)),
+            KeyCode::Char('u') if ctrl => go!(dv.scroll.saturating_sub(10)),
+            KeyCode::PageDown => go!((dv.scroll + 20).min(max)),
+            KeyCode::PageUp => go!(dv.scroll.saturating_sub(20)),
+            KeyCode::Char('g') => go!(0),
+            KeyCode::Char('G') => go!(max),
             // Jump between the files of the change, like clicking through the
             // web diff's file list.
             KeyCode::Char(']') => {
                 let files = dv.parsed.file_positions();
                 if let Some((_, at)) = files.iter().find(|(_, at)| *at as u16 > dv.scroll) {
-                    dv.scroll = (*at as u16).min(max);
+                    go!((*at as u16).min(max));
                 }
             }
             KeyCode::Char('[') => {
                 let files = dv.parsed.file_positions();
                 if let Some((_, at)) = files.iter().rev().find(|(_, at)| (*at as u16) < dv.scroll) {
-                    dv.scroll = *at as u16;
+                    go!(*at as u16);
                 }
             }
             _ => {}
         }
+    }
+
+    fn start_diff_comment(&mut self) {
+        let Some(dv) = self.diff.as_ref() else { return };
+        if dv.mr_id.is_empty() {
+            self.flash = Some("review comments: only available on MR/PR diffs".into());
+            return;
+        }
+        let idx = dv.cursor as usize;
+        let Some(row) = dv.parsed.rows.get(idx) else { return };
+        if matches!(row.kind, crate::diff::RowKind::FileHeader | crate::diff::RowKind::HunkHeader) {
+            self.flash = Some("move to a code line to comment".into());
+            return;
+        }
+        let Some(path) = dv.parsed.file_path_at(idx) else {
+            self.flash = Some("could not determine file path".into());
+            return;
+        };
+        self.diff_comment_request = Some(DiffCommentRequest {
+            mr_id: dv.mr_id.clone(),
+            mr_raw: dv.mr_raw.clone(),
+            path: path.to_string(),
+            new_line: row.lnum_right,
+            old_line: row.lnum_left,
+        });
     }
 
     fn open_selected(&self) {
@@ -1638,6 +1794,57 @@ impl App {
                 .spawn();
         }
     }
+
+    fn yank_selected(&mut self) {
+        let Some(row) = self.selected_row() else {
+            self.flash = Some("no row selected".into());
+            return;
+        };
+        let text = if !row.web_url.is_empty() {
+            row.web_url.clone()
+        } else {
+            row.id.clone()
+        };
+        if text.is_empty() {
+            self.flash = Some("nothing to copy".into());
+            return;
+        }
+        if copy_to_clipboard(&text) {
+            let label = if text.len() > 60 {
+                format!("{}…", &text[..57])
+            } else {
+                text
+            };
+            self.flash = Some(format!("copied: {label}"));
+        } else {
+            self.flash = Some("clipboard unavailable".into());
+        }
+    }
+}
+
+fn copy_to_clipboard(text: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let cmds: &[&[&str]] = if cfg!(target_os = "macos") {
+        &[&["pbcopy"]]
+    } else {
+        &[&["xclip", "-selection", "clipboard"], &["xsel", "--clipboard", "--input"]]
+    };
+    for args in cmds {
+        if let Ok(mut child) = Command::new(args[0])
+            .args(&args[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            return child.wait().map(|s| s.success()).unwrap_or(false);
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -2484,7 +2691,7 @@ mod tests {
     #[test]
     fn apply_diff_ok_parses_into_view() {
         let mut a = app();
-        a.diff = Some(DiffView { title: "t".into(), parsed: Default::default(), scroll: 5, loading: true, error: None });
+        a.diff = Some(DiffView { title: "t".into(), parsed: Default::default(), scroll: 5, cursor: 5, loading: true, error: None, mr_id: String::new(), mr_raw: serde_json::Value::Null });
         a.apply(Msg::Diff { result: Ok("@@ -1 +1 @@\n-a\n+b\n".into()) });
         let dv = a.diff.as_ref().unwrap();
         assert!(!dv.loading);
@@ -2495,7 +2702,7 @@ mod tests {
     #[test]
     fn apply_diff_err_sets_overlay_error() {
         let mut a = app();
-        a.diff = Some(DiffView { title: "t".into(), parsed: Default::default(), scroll: 0, loading: true, error: None });
+        a.diff = Some(DiffView { title: "t".into(), parsed: Default::default(), scroll: 0, cursor: 0, loading: true, error: None, mr_id: String::new(), mr_raw: serde_json::Value::Null });
         a.apply(Msg::Diff { result: Err("nope".into()) });
         assert_eq!(a.diff.as_ref().unwrap().error.as_deref(), Some("nope"));
     }
@@ -2548,6 +2755,11 @@ mod tests {
             error: None,
             last_fetch: std::time::Instant::now(),
             viewport_h: 0,
+            stream_done: false,
+            search: String::new(),
+            searching: false,
+            matches: vec![],
+            match_idx: 0,
         }
     }
 
@@ -2662,7 +2874,7 @@ mod tests {
     #[test]
     fn merge_from_diff_opens_confirm() {
         let mut a = app_with_mr();
-        a.diff = Some(DiffView { title: "t".into(), parsed: Default::default(), scroll: 0, loading: false, error: None });
+        a.diff = Some(DiffView { title: "t".into(), parsed: Default::default(), scroll: 0, cursor: 0, loading: false, error: None, mr_id: String::new(), mr_raw: serde_json::Value::Null });
         a.handle_key(KeyEvent::from(KeyCode::Char('M')));
         let p = a.pending_action.as_ref().expect("confirm modal open");
         assert!(matches!(p.kind, Pending::Tab(crate::backend::Action::MrMerge)));
@@ -2682,8 +2894,8 @@ mod tests {
             title: "Pipeline #5".into(),
             pipeline_id: "5".into(),
             jobs: vec![
-                crate::jobs::Job { id: "11".into(), name: "build".into(), stage: "b".into(), status: "success".into(), downstream: None },
-                crate::jobs::Job { id: "12".into(), name: "test".into(), stage: "t".into(), status: "running".into(), downstream: None },
+                crate::jobs::Job { id: "11".into(), name: "build".into(), stage: "b".into(), status: "success".into(), duration: "1m 5s".into(), downstream: None },
+                crate::jobs::Job { id: "12".into(), name: "test".into(), stage: "t".into(), status: "running".into(), duration: String::new(), downstream: None },
             ],
             selected: 0,
             loading: false,
@@ -2875,6 +3087,7 @@ mod tests {
                 name: "enduser".into(),
                 stage: "trigger".into(),
                 status: "success".into(),
+                duration: String::new(),
                 downstream: Some("999".into()),
             }],
             selected: 0,
@@ -2897,6 +3110,62 @@ mod tests {
         assert!(!a.log_view.as_ref().unwrap().follow);
         a.handle_key(KeyEvent::from(KeyCode::Char('G'))); // re-follow
         assert!(a.log_view.as_ref().unwrap().follow);
+    }
+
+    #[test]
+    fn log_search_finds_and_navigates() {
+        let mut a = app_with_pipeline();
+        jv_with_jobs(&mut a);
+        a.handle_key(KeyEvent::from(KeyCode::Enter)); // open log
+        let lv = a.log_view.as_mut().unwrap();
+        lv.rows = vec![
+            vec![(ratatui::style::Color::Reset, "line one".into())],
+            vec![(ratatui::style::Color::Reset, "error here".into())],
+            vec![(ratatui::style::Color::Reset, "line three".into())],
+            vec![(ratatui::style::Color::Reset, "another error".into())],
+        ];
+        lv.follow = false;
+        lv.scroll = 0;
+
+        // Enter search mode with /
+        a.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        assert!(a.log_view.as_ref().unwrap().searching);
+
+        // Type "error"
+        for c in "error".chars() {
+            a.handle_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        assert_eq!(a.log_view.as_ref().unwrap().search, "error");
+
+        // Enter to apply search
+        a.handle_key(KeyEvent::from(KeyCode::Enter));
+        let lv = a.log_view.as_ref().unwrap();
+        assert!(!lv.searching);
+        assert_eq!(lv.matches, vec![1, 3]);
+        assert_eq!(lv.scroll, 1); // jumped to first match
+
+        // n goes to next match
+        a.handle_key(KeyEvent::from(KeyCode::Char('n')));
+        let lv = a.log_view.as_ref().unwrap();
+        assert_eq!(lv.match_idx, 1);
+        assert_eq!(lv.scroll, 3);
+
+        // N goes back
+        a.handle_key(KeyEvent::from(KeyCode::Char('N')));
+        let lv = a.log_view.as_ref().unwrap();
+        assert_eq!(lv.match_idx, 0);
+        assert_eq!(lv.scroll, 1);
+
+        // Esc clears the search (but keeps the log open)
+        a.handle_key(KeyEvent::from(KeyCode::Esc));
+        let lv = a.log_view.as_ref().unwrap();
+        assert!(lv.search.is_empty());
+        assert!(lv.matches.is_empty());
+        assert!(a.log_view.is_some());
+
+        // Second Esc closes the log
+        a.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(a.log_view.is_none());
     }
 
     #[test]
@@ -2947,7 +3216,7 @@ mod tests {
         }
         let parsed = crate::diff::parse(&diff);
         let at: Vec<u16> = parsed.file_positions().iter().map(|(_, i)| *i as u16).collect();
-        a.diff = Some(DiffView { title: "d".into(), parsed, scroll: 0, loading: false, error: None });
+        a.diff = Some(DiffView { title: "d".into(), parsed, scroll: 0, cursor: 0, loading: false, error: None, mr_id: String::new(), mr_raw: serde_json::Value::Null });
         a.handle_key(KeyEvent::from(KeyCode::Char(']')));
         assert_eq!(a.diff.as_ref().unwrap().scroll, at[1]);
         a.handle_key(KeyEvent::from(KeyCode::Char(']')));
@@ -2970,8 +3239,11 @@ mod tests {
             title: "t".into(),
             parsed: crate::diff::parse("@@ -1 +1 @@\n-a\n+b\n"),
             scroll: 0,
+            cursor: 0,
             loading: false,
             error: None,
+            mr_id: String::new(),
+            mr_raw: serde_json::Value::Null,
         });
         a.handle_key(KeyEvent::from(KeyCode::Char('k'))); // up at top → stays 0
         assert_eq!(a.diff.as_ref().unwrap().scroll, 0);
@@ -2985,10 +3257,101 @@ mod tests {
     #[test]
     fn keys_do_not_leak_to_list_while_diff_open() {
         let mut a = app_with_mr();
-        a.diff = Some(DiffView { title: "t".into(), parsed: Default::default(), scroll: 0, loading: false, error: None });
+        a.diff = Some(DiffView { title: "t".into(), parsed: Default::default(), scroll: 0, cursor: 0, loading: false, error: None, mr_id: String::new(), mr_raw: serde_json::Value::Null });
         a.handle_key(KeyEvent::from(KeyCode::Char('q'))); // q closes diff, does NOT quit
         assert!(!a.should_quit);
         assert!(a.diff.is_none());
+    }
+
+    #[test]
+    fn diff_cursor_tracks_scroll() {
+        let mut a = app_with_mr();
+        a.diff = Some(DiffView {
+            title: "t".into(),
+            parsed: crate::diff::parse("@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n"),
+            scroll: 0,
+            cursor: 0,
+            loading: false,
+            error: None,
+            mr_id: "42".into(),
+            mr_raw: serde_json::Value::Null,
+        });
+        a.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        assert_eq!(a.diff.as_ref().unwrap().cursor, 1);
+        assert_eq!(a.diff.as_ref().unwrap().scroll, 1);
+        a.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        assert_eq!(a.diff.as_ref().unwrap().cursor, 2);
+    }
+
+    #[test]
+    fn c_on_code_line_sets_diff_comment_request() {
+        let mut a = app_with_mr();
+        let raw = serde_json::json!({"diff_refs": {"base_sha": "aaa", "head_sha": "bbb", "start_sha": "ccc"}});
+        a.diff = Some(DiffView {
+            title: "MR !42 diff".into(),
+            parsed: crate::diff::parse("diff --git a/src/app.rs b/src/app.rs\n@@ -1,2 +1,2 @@\n fn main() {\n-old\n+new\n"),
+            scroll: 0,
+            cursor: 3, // the Change row (-old / +new)
+            loading: false,
+            error: None,
+            mr_id: "42".into(),
+            mr_raw: raw,
+        });
+        a.handle_key(KeyEvent::from(KeyCode::Char('C')));
+        let req = a.take_diff_comment_request().expect("comment request set");
+        assert_eq!(req.mr_id, "42");
+        assert_eq!(req.path, "src/app.rs");
+        assert!(req.new_line.is_some() || req.old_line.is_some());
+    }
+
+    #[test]
+    fn c_on_header_line_flashes() {
+        let mut a = app_with_mr();
+        a.diff = Some(DiffView {
+            title: "MR !42 diff".into(),
+            parsed: crate::diff::parse("diff --git a/x.rs b/x.rs\n@@ -1 +1 @@\n-a\n+b\n"),
+            scroll: 0,
+            cursor: 0, // FileHeader row
+            loading: false,
+            error: None,
+            mr_id: "42".into(),
+            mr_raw: serde_json::Value::Null,
+        });
+        a.handle_key(KeyEvent::from(KeyCode::Char('C')));
+        assert!(a.diff_comment_request.is_none());
+        assert!(a.flash.is_some());
+    }
+
+    #[test]
+    fn c_on_commit_diff_flashes() {
+        let mut a = app_with_mr();
+        a.diff = Some(DiffView {
+            title: "commit abc".into(),
+            parsed: crate::diff::parse("@@ -1 +1 @@\n-a\n+b\n"),
+            scroll: 0,
+            cursor: 1,
+            loading: false,
+            error: None,
+            mr_id: String::new(), // commit diff has no MR id
+            mr_raw: serde_json::Value::Null,
+        });
+        a.handle_key(KeyEvent::from(KeyCode::Char('C')));
+        assert!(a.diff_comment_request.is_none());
+        assert!(a.flash.is_some());
+    }
+
+    #[test]
+    fn apply_review_commented_ok_flashes() {
+        let mut a = app();
+        a.apply(Msg::ReviewCommented { result: Ok(()) });
+        assert_eq!(a.flash.as_deref(), Some("review comment posted"));
+    }
+
+    #[test]
+    fn apply_review_commented_err_flashes() {
+        let mut a = app();
+        a.apply(Msg::ReviewCommented { result: Err("403 forbidden".into()) });
+        assert!(a.flash.as_deref().unwrap().contains("403 forbidden"));
     }
 }
 
