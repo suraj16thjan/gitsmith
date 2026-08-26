@@ -134,6 +134,40 @@ pub fn save(path: &Path, cfg: &Config) -> std::io::Result<()> {
     }
 }
 
+// --- repos cache ---
+
+/// The repos cache sits next to config.json as `repos.json`, keyed by
+/// `"glab:host"` / `"gh:host"` so each host keeps its own list.
+pub fn repos_cache_path(config_path: &Path) -> PathBuf {
+    config_path.with_file_name("repos.json")
+}
+
+/// Load the cached repo list for a host key (e.g. `"glab:gitlab.com"`).
+pub fn load_repos(config_path: &Path, key: &str) -> Vec<String> {
+    let path = repos_cache_path(config_path);
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<std::collections::HashMap<String, Vec<String>>>(&s).ok())
+        .and_then(|m| m.get(key).cloned())
+        .unwrap_or_default()
+}
+
+/// Save the repo list for a host key, preserving other hosts' entries.
+pub fn save_repos(config_path: &Path, key: &str, repos: &[String]) {
+    let path = repos_cache_path(config_path);
+    let mut map: std::collections::HashMap<String, Vec<String>> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    map.insert(key.to_string(), repos.to_vec());
+    if let Ok(json) = serde_json::to_string(&map) {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&path, json);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

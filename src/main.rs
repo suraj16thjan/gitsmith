@@ -62,13 +62,13 @@ fn run(
             app.handle_key(key);
         }
 
-        if let Some(id) = app.take_comment_request() {
+        if let Some((tab, id)) = app.take_comment_request() {
             // Suspend the TUI, edit, post, restore.
             ratatui::restore();
             // Read the backend now — the host picker can have swapped it.
             let backend = app.backend();
             let posted = action::edit_comment().and_then(|body| match body {
-                Some(b) => backend.comment(&id, &b).map(|_| true),
+                Some(b) => backend.comment(tab, &id, &b).map(|_| true),
                 None => Ok(false),
             });
             *terminal = ratatui::init();

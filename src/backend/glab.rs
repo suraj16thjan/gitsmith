@@ -203,6 +203,7 @@ fn glab_act_args(action: crate::backend::Action, id: &str) -> Option<Vec<String>
         MrApprove => owned(&["mr", "approve", id]),
         MrMerge => owned(&["mr", "merge", id, "--yes"]),
         MrClose => owned(&["mr", "close", id]),
+        MrReopen => owned(&["mr", "reopen", id]),
         PipelineCancel => owned(&["ci", "cancel", "pipeline", id]),
         PipelineRetry => return None, // no CLI pipeline-retry; act() uses the API
     })
@@ -218,8 +219,9 @@ fn glab_retry_path(project: &str, id: &str) -> String {
     format!("projects/{}/pipelines/{}/retry", encode_project(project), id)
 }
 
-fn glab_comment_args(id: &str, body: &str) -> Vec<String> {
-    owned(&["issue", "note", id, "-m", body])
+fn glab_comment_args(tab: Tab, id: &str, body: &str) -> Vec<String> {
+    let res = if tab == Tab::MergeRequests { "mr" } else { "issue" };
+    owned(&[res, "note", id, "-m", body])
 }
 
 /// POST args for creating a merge request through the REST API.
@@ -460,8 +462,8 @@ impl Backend for GlabBackend {
         Ok(())
     }
 
-    fn comment(&self, id: &str, body: &str) -> Result<()> {
-        let args = glab_comment_args(id, body);
+    fn comment(&self, tab: Tab, id: &str, body: &str) -> Result<()> {
+        let args = glab_comment_args(tab, id, body);
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
         glab_run(&argv)?;
         Ok(())
@@ -871,6 +873,8 @@ mod tests {
         assert_eq!(glab_act_args(MrMerge, "12"), Some(vec!["mr".to_string(), "merge".into(), "12".into(), "--yes".into()]));
         assert_eq!(glab_act_args(MrApprove, "12"), Some(vec!["mr".to_string(), "approve".into(), "12".into()]));
         assert_eq!(glab_act_args(IssueClose, "7"), Some(vec!["issue".to_string(), "close".into(), "7".into()]));
+        assert_eq!(glab_act_args(MrReopen, "12"), Some(vec!["mr".to_string(), "reopen".into(), "12".into()]));
+        assert_eq!(glab_act_args(IssueReopen, "7"), Some(vec!["issue".to_string(), "reopen".into(), "7".into()]));
         assert_eq!(glab_act_args(PipelineCancel, "99"), Some(vec!["ci".to_string(), "cancel".into(), "pipeline".into(), "99".into()]));
         assert_eq!(glab_act_args(PipelineRetry, "99"), None);
     }
@@ -883,7 +887,8 @@ mod tests {
 
     #[test]
     fn comment_args_mapping() {
-        assert_eq!(glab_comment_args("7", "hi"), vec!["issue", "note", "7", "-m", "hi"]);
+        assert_eq!(glab_comment_args(Tab::Issues, "7", "hi"), vec!["issue", "note", "7", "-m", "hi"]);
+        assert_eq!(glab_comment_args(Tab::MergeRequests, "12", "lgtm"), vec!["mr", "note", "12", "-m", "lgtm"]);
     }
 
     #[test]

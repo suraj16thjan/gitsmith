@@ -101,6 +101,7 @@ pub enum Action {
     MrApprove,
     MrMerge,
     MrClose,
+    MrReopen,
     PipelineRetry,
     PipelineCancel,
 }
@@ -206,6 +207,7 @@ impl Action {
             Action::MrApprove => format!("Approve MR !{id}?"),
             Action::MrMerge => format!("Merge MR !{id}?"),
             Action::MrClose => format!("Close MR !{id}?"),
+            Action::MrReopen => format!("Reopen MR !{id}?"),
             Action::PipelineRetry => format!("Retry pipeline #{id}?"),
             Action::PipelineCancel => format!("Cancel pipeline #{id}?"),
         }
@@ -221,6 +223,7 @@ pub fn action_for(tab: Tab, key: char) -> Option<Action> {
         (Tab::MergeRequests, 'a') => Some(Action::MrApprove),
         (Tab::MergeRequests, 'M') => Some(Action::MrMerge),
         (Tab::MergeRequests, 'c') => Some(Action::MrClose),
+        (Tab::MergeRequests, 'O') => Some(Action::MrReopen),
         (Tab::Pipelines, 'r') => Some(Action::PipelineRetry),
         (Tab::Pipelines, 'd') => Some(Action::PipelineCancel),
         _ => None,
@@ -389,7 +392,7 @@ pub trait Backend: Send + Sync {
         anyhow::bail!("action not supported by this backend")
     }
 
-    fn comment(&self, _id: &str, _body: &str) -> anyhow::Result<()> {
+    fn comment(&self, _tab: Tab, _id: &str, _body: &str) -> anyhow::Result<()> {
         anyhow::bail!("comment not supported by this backend")
     }
 

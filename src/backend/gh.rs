@@ -177,6 +177,7 @@ fn gh_act_args(action: crate::backend::Action, id: &str) -> Vec<String> {
         MrApprove => owned(&["pr", "review", "--approve", id]),
         MrMerge => owned(&["pr", "merge", id, "--merge"]),
         MrClose => owned(&["pr", "close", id]),
+        MrReopen => owned(&["pr", "reopen", id]),
         PipelineRetry => owned(&["run", "rerun", id]),
         PipelineCancel => owned(&["run", "cancel", id]),
     }
@@ -252,7 +253,7 @@ impl Backend for GhBackend {
         Ok(())
     }
 
-    fn comment(&self, id: &str, body: &str) -> Result<()> {
+    fn comment(&self, _tab: Tab, id: &str, body: &str) -> Result<()> {
         let args = gh_comment_args(id, body);
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
         crate::backend::run("gh", &argv)?;
@@ -280,7 +281,11 @@ impl Backend for GhBackend {
     fn job_log(&self, job_id: &str) -> Result<String> {
         let args = gh_job_log_args(job_id);
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-        crate::backend::run("gh", &argv)
+        crate::backend::run("gh", &argv).or_else(|_| {
+            // Fallback: `gh run view --job` works for completed runs where the
+            // raw API endpoint may 404 (expired logs, permission, or redirect issues).
+            crate::backend::run("gh", &["run", "view", "--job", job_id, "--log"])
+        })
     }
 
     fn job_act(&self, action: crate::backend::JobAction, job_id: &str) -> Result<()> {
@@ -577,6 +582,8 @@ mod tests {
         assert_eq!(gh_act_args(MrMerge, "12"), vec!["pr", "merge", "12", "--merge"]);
         assert_eq!(gh_act_args(MrApprove, "12"), vec!["pr", "review", "--approve", "12"]);
         assert_eq!(gh_act_args(IssueClose, "7"), vec!["issue", "close", "7"]);
+        assert_eq!(gh_act_args(MrReopen, "12"), vec!["pr", "reopen", "12"]);
+        assert_eq!(gh_act_args(IssueReopen, "7"), vec!["issue", "reopen", "7"]);
         assert_eq!(gh_act_args(PipelineRetry, "99"), vec!["run", "rerun", "99"]);
         assert_eq!(gh_act_args(PipelineCancel, "99"), vec!["run", "cancel", "99"]);
     }

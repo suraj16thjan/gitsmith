@@ -35,6 +35,8 @@ pub struct DiffView {
     pub mr_id: String,
     /// The MR/PR's raw JSON, carrying diff_refs (GitLab) or head.sha (GitHub).
     pub mr_raw: serde_json::Value,
+    /// `:` goto-line input — when `Some`, keystrokes go into the number buffer.
+    pub goto_input: Option<String>,
 }
 
 pub struct DetailView {
@@ -283,7 +285,7 @@ pub struct App {
     pub theme_picker: Option<usize>,
     theme_idx: usize,
     repos_cache: Vec<String>,
-    comment_request: Option<String>,
+    comment_request: Option<(Tab, String)>,
     diff_comment_request: Option<DiffCommentRequest>,
     repo: String,
     kind: Kind,
@@ -296,6 +298,7 @@ impl App {
         let mut app = App::idle(backend, kind, repo, tx);
         app.refresh_active();
         // Prefetch the repo list in the background so `P` opens instantly.
+        // The disk cache (loaded later via load_config) may already have it.
         fetch::spawn_repos(app.backend.clone(), app.tx.clone());
         app
     }
@@ -527,7 +530,10 @@ impl App {
         crate::backend::set_host_override(host);
         crate::backend::set_repo_override(None);
         self.repo.clear();
-        self.repos_cache.clear();
+        // Load the disk-cached repo list for this host so the picker opens fast.
+        self.repos_cache = self.config_path.as_ref()
+            .map(|p| crate::config::load_repos(p, &self.repos_cache_key()))
+            .unwrap_or_default();
         self.tabs = Tab::ALL.iter().map(|_| TabState::default()).collect();
         self.diff = None;
         self.detail = None;
@@ -638,7 +644,8 @@ impl App {
     }
 
     fn open_repo_picker(&mut self) {
-        // Open instantly from the prefetched cache; only fetch if it's still empty.
+        // Open instantly from the in-memory or disk cache; always refresh in the
+        // background so new repos show up without restarting.
         let cached = self.repos_cache.clone();
         let loading = cached.is_empty();
         self.repo_picker = Some(RepoPicker {
@@ -648,15 +655,18 @@ impl App {
             loading,
             error: None,
         });
-        if loading {
-            fetch::spawn_repos(self.backend.clone(), self.tx.clone());
-        }
+        fetch::spawn_repos(self.backend.clone(), self.tx.clone());
     }
 
     /// Adopt the saved theme and tab layout, and persist later changes to `path`.
     /// Called once at startup; without it the app runs on defaults and saves nothing.
     pub fn load_config(&mut self, path: std::path::PathBuf) {
         let cfg = crate::config::load(&path);
+        // Warm the repos cache from disk so `P` opens instantly.
+        let cached = crate::config::load_repos(&path, &self.repos_cache_key());
+        if !cached.is_empty() {
+            self.repos_cache = cached;
+        }
         self.config_path = Some(path);
         self.theme_idx = cfg.theme;
         crate::ui::set_theme(cfg.theme);
@@ -667,6 +677,15 @@ impl App {
             self.active = self.visible_tabs().first().copied().unwrap_or(0);
             self.refresh_active();
         }
+    }
+
+    fn repos_cache_key(&self) -> String {
+        let prefix = match self.kind {
+            Kind::Glab => "glab",
+            Kind::Gh => "gh",
+        };
+        let host = crate::backend::host_override().unwrap_or_default();
+        format!("{prefix}:{host}")
     }
 
     /// Best-effort write of the current preferences; a no-op without a config path.
@@ -1060,7 +1079,10 @@ impl App {
             },
             Msg::Repos { result } => match result {
                 Ok(repos) => {
-                    self.repos_cache = repos.clone(); // cache for instant future opens
+                    self.repos_cache = repos.clone();
+                    if let Some(path) = &self.config_path {
+                        crate::config::save_repos(path, &self.repos_cache_key(), &repos);
+                    }
                     if let Some(rp) = self.repo_picker.as_mut() {
                         rp.loading = false;
                         rp.error = None;
@@ -1119,7 +1141,7 @@ impl App {
         self.visible_rows().into_iter().nth(i)
     }
 
-    pub fn take_comment_request(&mut self) -> Option<String> {
+    pub fn take_comment_request(&mut self) -> Option<(Tab, String)> {
         self.comment_request.take()
     }
 
@@ -1298,7 +1320,8 @@ impl App {
                 self.tab_manager = Some(cur);
             }
             KeyCode::Enter => self.open_detail(),
-            KeyCode::Char('y') => self.yank_selected(),
+            KeyCode::Char('y') => self.yank_selected(false),
+            KeyCode::Char('Y') => self.yank_selected(true),
             KeyCode::Char(c) => self.handle_action_key(c),
             _ => {}
         }
@@ -1308,9 +1331,9 @@ impl App {
         let tab = Tab::ALL[self.active];
         let id = self.selected_row().map(|r| r.id.clone()).filter(|s| !s.is_empty());
         // Comment: special-case (needs the terminal).
-        if c == 'C' && tab == Tab::Issues {
+        if c == 'C' && matches!(tab, Tab::Issues | Tab::MergeRequests) {
             if let Some(id) = id {
-                self.comment_request = Some(id);
+                self.comment_request = Some((tab, id));
             } else {
                 self.flash = Some("comment: no row selected".into());
             }
@@ -1356,6 +1379,7 @@ impl App {
             error: None,
             mr_id: id.clone(),
             mr_raw,
+            goto_input: None,
         });
         fetch::spawn_diff(self.backend.clone(), tab, id, self.tx.clone());
     }
@@ -1403,15 +1427,22 @@ impl App {
     }
 
     fn handle_detail_key(&mut self, key: KeyEvent) {
-        // On an MR detail: `v` stacks the diff; a/M/c approve/merge/close (via the
-        // same confirm modal as the list). Handled before borrowing the overlay.
-        if Tab::ALL[self.active] == Tab::MergeRequests {
+        // On an MR detail: `v` stacks the diff; a/M/c/O approve/merge/close/reopen;
+        // C comment (via the same paths as the list). Handled before borrowing the overlay.
+        let tab = Tab::ALL[self.active];
+        if matches!(tab, Tab::MergeRequests | Tab::Issues) {
+            if let KeyCode::Char('C') = key.code {
+                self.handle_action_key('C');
+                return;
+            }
+        }
+        if tab == Tab::MergeRequests {
             match key.code {
                 KeyCode::Char('v') => {
                     self.open_diff();
                     return;
                 }
-                KeyCode::Char(c @ ('a' | 'M' | 'c')) => {
+                KeyCode::Char(c @ ('a' | 'M' | 'c' | 'O')) => {
                     self.handle_action_key(c);
                     return;
                 }
@@ -1450,6 +1481,7 @@ impl App {
             error: None,
             mr_id: String::new(),
             mr_raw: serde_json::Value::Null,
+            goto_input: None,
         });
         fetch::spawn_commit_diff(self.backend.clone(), id, self.tx.clone());
     }
@@ -1465,7 +1497,13 @@ impl App {
             return;
         }
         let status = row.cells.get(1).cloned().unwrap_or_default();
-        self.open_jobs_for(id.clone(), format!("Pipeline #{id} · {status}"));
+        let dur = row.cells.get(5).cloned().unwrap_or_default();
+        let title = if dur.is_empty() {
+            format!("Pipeline #{id} · {status}")
+        } else {
+            format!("Pipeline #{id} · {status} · {dur}")
+        };
+        self.open_jobs_for(id.clone(), title);
     }
 
     fn open_jobs_for(&mut self, pipeline_id: String, title: String) {
@@ -1714,8 +1752,14 @@ impl App {
     }
 
     fn handle_diff_key(&mut self, key: KeyEvent) {
-        // The diff only opens on MRs, so a/M/c approve/merge/close here too.
-        if let KeyCode::Char(c @ ('a' | 'M' | 'c')) = key.code {
+        // `:` goto-line mode — captures all keys while active.
+        if let Some(dv) = self.diff.as_mut() {
+            if dv.goto_input.is_some() {
+                return self.handle_diff_goto(key);
+            }
+        }
+        // The diff only opens on MRs, so a/M/c/O approve/merge/close/reopen here too.
+        if let KeyCode::Char(c @ ('a' | 'M' | 'c' | 'O')) = key.code {
             self.handle_action_key(c);
             return;
         }
@@ -1738,6 +1782,7 @@ impl App {
             KeyCode::PageUp => go!(dv.scroll.saturating_sub(20)),
             KeyCode::Char('g') => go!(0),
             KeyCode::Char('G') => go!(max),
+            KeyCode::Char(':') => { dv.goto_input = Some(String::new()); }
             // Jump between the files of the change, like clicking through the
             // web diff's file list.
             KeyCode::Char(']') => {
@@ -1750,6 +1795,51 @@ impl App {
                 let files = dv.parsed.file_positions();
                 if let Some((_, at)) = files.iter().rev().find(|(_, at)| (*at as u16) < dv.scroll) {
                     go!(*at as u16);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_diff_goto(&mut self, key: KeyEvent) {
+        let Some(dv) = self.diff.as_mut() else { return };
+        let max = dv.parsed.rows.len().saturating_sub(1) as u16;
+        match key.code {
+            KeyCode::Esc => { dv.goto_input = None; }
+            KeyCode::Backspace => {
+                if let Some(ref mut buf) = dv.goto_input {
+                    buf.pop();
+                    if buf.is_empty() { dv.goto_input = None; }
+                }
+            }
+            KeyCode::Char(c) if c.is_ascii_digit() => {
+                if let Some(ref mut buf) = dv.goto_input {
+                    buf.push(c);
+                }
+            }
+            KeyCode::Enter => {
+                let target: u32 = dv.goto_input.as_deref()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                dv.goto_input = None;
+                if target == 0 {
+                    return;
+                }
+                // Find the diff row whose new-file (right) line number matches,
+                // scoped to the file the cursor is currently in.
+                let cur_file = dv.parsed.file_path_at(dv.cursor as usize)
+                    .map(str::to_string);
+                if let Some(idx) = dv.parsed.rows.iter().enumerate().position(|(i, r)| {
+                    r.lnum_right == Some(target) && {
+                        let f = dv.parsed.file_path_at(i).map(str::to_string);
+                        f == cur_file
+                    }
+                }) {
+                    let pos = (idx as u16).min(max);
+                    dv.scroll = pos;
+                    dv.cursor = pos;
+                } else {
+                    self.flash = Some(format!("line {target} not in this diff"));
                 }
             }
             _ => {}
@@ -1795,15 +1885,41 @@ impl App {
         }
     }
 
-    fn yank_selected(&mut self) {
+    fn repo_https_url(&self) -> String {
+        if self.repo.is_empty() {
+            return String::new();
+        }
+        let host = crate::backend::host_override().unwrap_or_else(|| {
+            match self.kind {
+                Kind::Glab => "gitlab.com".into(),
+                Kind::Gh => "github.com".into(),
+            }
+        });
+        format!("https://{}/{}", host, self.repo)
+    }
+
+    fn yank_selected(&mut self, force_repo_url: bool) {
+        if force_repo_url {
+            let url = self.repo_https_url();
+            if url.is_empty() {
+                self.flash = Some("no repo to copy".into());
+                return;
+            }
+            if copy_to_clipboard(&url) {
+                self.flash = Some(format!("copied: {url}"));
+            } else {
+                self.flash = Some("clipboard unavailable".into());
+            }
+            return;
+        }
         let Some(row) = self.selected_row() else {
             self.flash = Some("no row selected".into());
             return;
         };
-        let text = if !row.web_url.is_empty() {
-            row.web_url.clone()
-        } else {
-            row.id.clone()
+        let tab = Tab::ALL[self.active];
+        let text = match tab {
+            Tab::Tags | Tab::Branches | Tab::Commits => row.id.clone(),
+            _ => if !row.web_url.is_empty() { row.web_url.clone() } else { row.id.clone() },
         };
         if text.is_empty() {
             self.flash = Some("nothing to copy".into());
@@ -2684,14 +2800,18 @@ mod tests {
         a.tabs[0].rows = vec![Row { id: "7".into(), cells: vec!["7".into()], web_url: String::new(), raw: serde_json::Value::Null }];
         a.tabs[0].table_state.select(Some(0));
         a.handle_key(KeyEvent::from(KeyCode::Char('C')));
-        assert_eq!(a.take_comment_request().as_deref(), Some("7"));
+        let req = a.take_comment_request();
+        assert!(req.is_some());
+        let (tab, id) = req.unwrap();
+        assert_eq!(tab, Tab::Issues);
+        assert_eq!(id, "7");
         assert!(a.take_comment_request().is_none()); // taken once
     }
 
     #[test]
     fn apply_diff_ok_parses_into_view() {
         let mut a = app();
-        a.diff = Some(DiffView { title: "t".into(), parsed: Default::default(), scroll: 5, cursor: 5, loading: true, error: None, mr_id: String::new(), mr_raw: serde_json::Value::Null });
+        a.diff = Some(DiffView { title: "t".into(), parsed: Default::default(), scroll: 5, cursor: 5, loading: true, error: None, mr_id: String::new(), mr_raw: serde_json::Value::Null, goto_input: None });
         a.apply(Msg::Diff { result: Ok("@@ -1 +1 @@\n-a\n+b\n".into()) });
         let dv = a.diff.as_ref().unwrap();
         assert!(!dv.loading);
@@ -2702,7 +2822,7 @@ mod tests {
     #[test]
     fn apply_diff_err_sets_overlay_error() {
         let mut a = app();
-        a.diff = Some(DiffView { title: "t".into(), parsed: Default::default(), scroll: 0, cursor: 0, loading: true, error: None, mr_id: String::new(), mr_raw: serde_json::Value::Null });
+        a.diff = Some(DiffView { title: "t".into(), parsed: Default::default(), scroll: 0, cursor: 0, loading: true, error: None, mr_id: String::new(), mr_raw: serde_json::Value::Null, goto_input: None });
         a.apply(Msg::Diff { result: Err("nope".into()) });
         assert_eq!(a.diff.as_ref().unwrap().error.as_deref(), Some("nope"));
     }
@@ -2874,7 +2994,7 @@ mod tests {
     #[test]
     fn merge_from_diff_opens_confirm() {
         let mut a = app_with_mr();
-        a.diff = Some(DiffView { title: "t".into(), parsed: Default::default(), scroll: 0, cursor: 0, loading: false, error: None, mr_id: String::new(), mr_raw: serde_json::Value::Null });
+        a.diff = Some(DiffView { title: "t".into(), parsed: Default::default(), scroll: 0, cursor: 0, loading: false, error: None, mr_id: String::new(), mr_raw: serde_json::Value::Null, goto_input: None });
         a.handle_key(KeyEvent::from(KeyCode::Char('M')));
         let p = a.pending_action.as_ref().expect("confirm modal open");
         assert!(matches!(p.kind, Pending::Tab(crate::backend::Action::MrMerge)));
@@ -3216,7 +3336,7 @@ mod tests {
         }
         let parsed = crate::diff::parse(&diff);
         let at: Vec<u16> = parsed.file_positions().iter().map(|(_, i)| *i as u16).collect();
-        a.diff = Some(DiffView { title: "d".into(), parsed, scroll: 0, cursor: 0, loading: false, error: None, mr_id: String::new(), mr_raw: serde_json::Value::Null });
+        a.diff = Some(DiffView { title: "d".into(), parsed, scroll: 0, cursor: 0, loading: false, error: None, mr_id: String::new(), mr_raw: serde_json::Value::Null, goto_input: None });
         a.handle_key(KeyEvent::from(KeyCode::Char(']')));
         assert_eq!(a.diff.as_ref().unwrap().scroll, at[1]);
         a.handle_key(KeyEvent::from(KeyCode::Char(']')));
@@ -3244,6 +3364,7 @@ mod tests {
             error: None,
             mr_id: String::new(),
             mr_raw: serde_json::Value::Null,
+            goto_input: None,
         });
         a.handle_key(KeyEvent::from(KeyCode::Char('k'))); // up at top → stays 0
         assert_eq!(a.diff.as_ref().unwrap().scroll, 0);
@@ -3257,7 +3378,7 @@ mod tests {
     #[test]
     fn keys_do_not_leak_to_list_while_diff_open() {
         let mut a = app_with_mr();
-        a.diff = Some(DiffView { title: "t".into(), parsed: Default::default(), scroll: 0, cursor: 0, loading: false, error: None, mr_id: String::new(), mr_raw: serde_json::Value::Null });
+        a.diff = Some(DiffView { title: "t".into(), parsed: Default::default(), scroll: 0, cursor: 0, loading: false, error: None, mr_id: String::new(), mr_raw: serde_json::Value::Null, goto_input: None });
         a.handle_key(KeyEvent::from(KeyCode::Char('q'))); // q closes diff, does NOT quit
         assert!(!a.should_quit);
         assert!(a.diff.is_none());
@@ -3275,6 +3396,7 @@ mod tests {
             error: None,
             mr_id: "42".into(),
             mr_raw: serde_json::Value::Null,
+            goto_input: None,
         });
         a.handle_key(KeyEvent::from(KeyCode::Char('j')));
         assert_eq!(a.diff.as_ref().unwrap().cursor, 1);
@@ -3296,6 +3418,7 @@ mod tests {
             error: None,
             mr_id: "42".into(),
             mr_raw: raw,
+            goto_input: None,
         });
         a.handle_key(KeyEvent::from(KeyCode::Char('C')));
         let req = a.take_diff_comment_request().expect("comment request set");
@@ -3316,6 +3439,7 @@ mod tests {
             error: None,
             mr_id: "42".into(),
             mr_raw: serde_json::Value::Null,
+            goto_input: None,
         });
         a.handle_key(KeyEvent::from(KeyCode::Char('C')));
         assert!(a.diff_comment_request.is_none());
@@ -3334,6 +3458,7 @@ mod tests {
             error: None,
             mr_id: String::new(), // commit diff has no MR id
             mr_raw: serde_json::Value::Null,
+            goto_input: None,
         });
         a.handle_key(KeyEvent::from(KeyCode::Char('C')));
         assert!(a.diff_comment_request.is_none());

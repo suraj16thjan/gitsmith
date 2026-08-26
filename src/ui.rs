@@ -1099,15 +1099,17 @@ fn render_diff(f: &mut Frame, area: Rect, app: &App) {
     let dv = app.diff.as_ref().unwrap();
     let title = if dv.loading {
         format!("{} — loading diff…", dv.title)
+    } else if let Some(ref buf) = dv.goto_input {
+        format!("{}  ·  :{buf}▏", dv.title)
     } else if let Some(e) = &dv.error {
         format!("{} — error: {e}", dv.title)
     } else {
         let (ta, td): (u32, u32) = dv.parsed.file_stats.iter().fold((0, 0), |(a, d), (fa, fd)| (a + fa, d + fd));
         let stat = if ta > 0 || td > 0 { format!(" (+{ta} -{td})") } else { String::new() };
         if dv.mr_id.is_empty() {
-            format!("{}  ·  {} files{stat}  ·  j/k scroll · [ ] file · q close", dv.title, dv.parsed.files)
+            format!("{}  ·  {} files{stat}  ·  j/k scroll · [ ] file · :line goto · q close", dv.title, dv.parsed.files)
         } else {
-            format!("{}  ·  {} files{stat}  ·  j/k scroll · [ ] file · C comment · a/M/c act · q close", dv.title, dv.parsed.files)
+            format!("{}  ·  {} files{stat}  ·  j/k scroll · [ ] file · :line goto · C comment · a/M/c act · q close", dv.title, dv.parsed.files)
         }
     };
     let body = overlay_frame(f, area, &title, theme().accent);
@@ -1364,7 +1366,8 @@ fn render_help(f: &mut Frame, area: Rect, app: &App) {
                 ("f  /", "filter this tab — each tab keeps its own query"),
                 ("/ n N", "search in job log, next/prev match"),
                 ("o", "open the selected item in the browser"),
-                ("y", "copy the selected item's URL to clipboard"),
+                ("y", "copy tag/branch/hash on those tabs, item URL elsewhere"),
+                ("Y", "copy the repo URL"),
                 ("x", "commands gitsmith has run, with ✓/✗"),
                 ("R", "refresh the current tab"),
             ],
@@ -1373,9 +1376,10 @@ fn render_help(f: &mut Frame, area: Rect, app: &App) {
             "Changing things",
             &[
                 ("n", "new MR/PR, issue, member, pipeline, or tag — on those tabs"),
-                ("a  M  c", "approve · merge · close (MRs/PRs)"),
-                ("C", "inline review comment on a diff line (MRs/PRs diff view)"),
-                ("c  O  C", "close · reopen · comment (Issues)"),
+                ("a  M  c  O", "approve · merge · close · reopen (MRs/PRs)"),
+                ("C", "comment (Issues, MRs/PRs — list or detail view)"),
+                (":  C", "goto line · inline review comment (MRs/PRs diff view)"),
+                ("c  O", "close · reopen (Issues)"),
                 ("r  d  p", "retry · cancel · play manual (Pipelines, and jobs inside one)"),
                 ("y  n", "confirm / cancel the [y/n] prompt"),
             ],
@@ -1649,6 +1653,7 @@ mod tests {
             error: None,
             mr_id: String::new(),
             mr_raw: serde_json::Value::Null,
+            goto_input: None,
         });
         let mut terminal = Terminal::new(TestBackend::new(110, 16)).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
@@ -1735,7 +1740,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let mut app = App::new(Arc::new(Fake), Kind::Glab, "o/r".into(), tx);
         app.show_help = true;
-        let mut terminal = Terminal::new(TestBackend::new(90, 40)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(90, 42)).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let text = buffer_to_string(terminal.backend().buffer());
         for section in ["NAVIGATION", "VIEWING", "CHANGING THINGS", "WHERE YOU ARE", "APPEARANCE"] {
@@ -1789,6 +1794,7 @@ mod tests {
             error: None,
             mr_id: String::new(),
             mr_raw: serde_json::Value::Null,
+            goto_input: None,
         });
         let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
@@ -1815,6 +1821,7 @@ mod tests {
             error: None,
             mr_id: String::new(),
             mr_raw: serde_json::Value::Null,
+            goto_input: None,
         });
         let mut terminal = Terminal::new(TestBackend::new(120, 10)).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
@@ -1836,6 +1843,7 @@ mod tests {
             error: None,
             mr_id: String::new(),
             mr_raw: serde_json::Value::Null,
+            goto_input: None,
         });
         let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
