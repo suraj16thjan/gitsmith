@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 pub enum Msg {
     Fetched { tab: Tab, page: u32, result: Result<Vec<Row>, String> },
-    Acted { tab: Tab, result: Result<(), String> },
+    /// A tab action finished; `Ok` carries what the CLI printed.
+    Acted { tab: Tab, action: Action, id: String, result: Result<String, String> },
     Diff { result: Result<String, String> },
     Comments { result: Result<String, String> },
     Jobs { result: Result<String, String> },
@@ -71,7 +72,7 @@ pub fn spawn_create_issue(backend: Arc<dyn Backend>, title: String, body: String
 pub fn spawn_act(backend: Arc<dyn Backend>, tab: Tab, action: Action, id: String, tx: Sender<Msg>) {
     std::thread::spawn(move || {
         let result = backend.act(action, &id).map_err(|e| format!("{e:#}"));
-        let _ = tx.send(Msg::Acted { tab, result });
+        let _ = tx.send(Msg::Acted { tab, action, id, result });
     });
 }
 
@@ -285,8 +286,8 @@ mod tests {
             Ok(vec![Row { id: String::new(), cells: vec!["x".into()], web_url: String::new(), raw: serde_json::Value::Null }])
         }
 
-        fn act(&self, _action: Action, _id: &str) -> anyhow::Result<()> {
-            Ok(())
+        fn act(&self, _action: Action, _id: &str) -> anyhow::Result<String> {
+            Ok(String::new())
         }
 
         fn diff(&self, _t: Tab, _id: &str) -> anyhow::Result<String> {
@@ -354,7 +355,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         spawn_act(Arc::new(FakeOk), Tab::MergeRequests, crate::backend::Action::MrApprove, "1".into(), tx);
         match rx.recv().unwrap() {
-            Msg::Acted { tab, result } => {
+            Msg::Acted { tab, result, .. } => {
                 assert_eq!(tab, Tab::MergeRequests);
                 assert!(result.is_ok());
             }

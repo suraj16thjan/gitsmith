@@ -246,11 +246,10 @@ impl Backend for GhBackend {
         parse(tab, &out, Utc::now())
     }
 
-    fn act(&self, action: crate::backend::Action, id: &str) -> Result<()> {
+    fn act(&self, action: crate::backend::Action, id: &str) -> Result<String> {
         let args = gh_act_args(action, id);
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-        crate::backend::run("gh", &argv)?;
-        Ok(())
+        crate::backend::run("gh", &argv)
     }
 
     fn comment(&self, _tab: Tab, id: &str, body: &str) -> Result<()> {

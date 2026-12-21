@@ -201,7 +201,10 @@ fn glab_act_args(action: crate::backend::Action, id: &str) -> Option<Vec<String>
         IssueClose => owned(&["issue", "close", id]),
         IssueReopen => owned(&["issue", "reopen", id]),
         MrApprove => owned(&["mr", "approve", id]),
-        MrMerge => owned(&["mr", "merge", id, "--yes"]),
+        // `M` means merge now, like `gh pr merge --merge`. glab otherwise turns on
+        // auto-merge whenever the MR has a pipeline: a running one leaves the MR open,
+        // a failed one makes glab refuse outright — even where GitLab would merge.
+        MrMerge => owned(&["mr", "merge", id, "--yes", "--auto-merge=false"]),
         MrClose => owned(&["mr", "close", id]),
         MrReopen => owned(&["mr", "reopen", id]),
         PipelineCancel => owned(&["ci", "cancel", "pipeline", id]),
@@ -447,19 +450,17 @@ impl Backend for GlabBackend {
         parse(tab, &out, Utc::now())
     }
 
-    fn act(&self, action: crate::backend::Action, id: &str) -> Result<()> {
-        let args: Vec<String> = match glab_act_args(action, id) {
-            Some(args) => args,
-            None => {
-                // PipelineRetry: POST the pipeline-retry API endpoint.
-                let project = current_project()?;
-                let path = glab_retry_path(&project, id);
-                owned(&["api", "--method", "POST", &path])
-            }
+    fn act(&self, action: crate::backend::Action, id: &str) -> Result<String> {
+        let Some(args) = glab_act_args(action, id) else {
+            // PipelineRetry: POST the pipeline-retry API endpoint. Its output is
+            // the pipeline JSON, nothing to show a person.
+            let project = current_project()?;
+            let path = glab_retry_path(&project, id);
+            glab_run(&["api", "--method", "POST", &path])?;
+            return Ok(String::new());
         };
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-        glab_run(&argv)?;
-        Ok(())
+        glab_run(&argv)
     }
 
     fn comment(&self, tab: Tab, id: &str, body: &str) -> Result<()> {
@@ -870,7 +871,10 @@ mod tests {
     #[test]
     fn act_args_mapping() {
         use crate::backend::Action::*;
-        assert_eq!(glab_act_args(MrMerge, "12"), Some(vec!["mr".to_string(), "merge".into(), "12".into(), "--yes".into()]));
+        assert_eq!(
+            glab_act_args(MrMerge, "12"),
+            Some(vec!["mr".to_string(), "merge".into(), "12".into(), "--yes".into(), "--auto-merge=false".into()])
+        );
         assert_eq!(glab_act_args(MrApprove, "12"), Some(vec!["mr".to_string(), "approve".into(), "12".into()]));
         assert_eq!(glab_act_args(IssueClose, "7"), Some(vec!["issue".to_string(), "close".into(), "7".into()]));
         assert_eq!(glab_act_args(MrReopen, "12"), Some(vec!["mr".to_string(), "reopen".into(), "12".into()]));

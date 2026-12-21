@@ -83,7 +83,7 @@ The header's right side always lists the keys that do something in the view you'
 - `n` — new MR/PR (MRs/PRs), new issue (Issues), add member (Members), new pipeline (Pipelines), new tag (Tags)
 - `f` or `/` — filter the current tab (each tab keeps its own query; `Esc` clears it)
 - `o` — open in browser
-- `P` — switch repo (fuzzy)
+- `P` — switch repo (fuzzy), from any view
 - `S` — switch host (GitLab / GitHub, and which instance)
 - `T` — tab manager (reorder / hide tabs)
 - `t` — theme picker
@@ -94,7 +94,7 @@ The header's right side always lists the keys that do something in the view you'
 
 ### Tab actions (with confirm)
 - Issues: `c` close · `O` reopen · `C` comment (`$EDITOR`)
-- MRs/PRs: `a` approve · `M` merge · `c` close
+- MRs/PRs: `a` approve · `M` merge now (never sets auto-merge) · `c` close
 - Pipelines: `r` retry · `d` cancel
 
 ### Overlays (diff / detail / jobs / log)

@@ -1328,7 +1328,10 @@ fn status_text(app: &App) -> String {
     } else if let Some(f) = &app.flash {
         f.clone()
     } else if let Some(e) = &ts.error {
-        format!("error: {e}")
+        // The status bar is one row: a CLI's multi-line reason would show only
+        // its first line, often a heading without the why.
+        let one_line: Vec<&str> = e.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        format!("error: {}", one_line.join(" · "))
     } else if !app.has_repo() {
         "no repo selected — press P to choose one   (? help · ^C quit)".into()
     } else if let Some((line, ok)) = crate::backend::recent_cmds().pop() {
@@ -1387,7 +1390,7 @@ fn render_help(f: &mut Frame, area: Rect, app: &App) {
         (
             "Where you are",
             &[
-                ("P", "switch repo — fuzzy-find across your account"),
+                ("P", "switch repo — fuzzy-find across your account, from any view"),
                 ("S", "switch host — GitLab / GitHub, and which instance"),
             ],
         ),

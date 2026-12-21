@@ -212,6 +212,25 @@ impl Action {
             Action::PipelineCancel => format!("Cancel pipeline #{id}?"),
         }
     }
+
+    /// The flash once the action went through: the CLI's own last word (glab says
+    /// "✓ Merged!", or the merge status when GitLab hasn't merged yet), else a
+    /// generic line — gh prints nothing when it isn't on a terminal.
+    pub fn outcome(&self, id: &str, out: &str) -> String {
+        if let Some(line) = out.lines().map(str::trim).rfind(|l| !l.is_empty() && !l.starts_with("http")) {
+            return line.to_string();
+        }
+        match self {
+            Action::IssueClose => format!("closed issue #{id}"),
+            Action::IssueReopen => format!("reopened issue #{id}"),
+            Action::MrApprove => format!("approved MR !{id}"),
+            Action::MrMerge => format!("merged MR !{id}"),
+            Action::MrClose => format!("closed MR !{id}"),
+            Action::MrReopen => format!("reopened MR !{id}"),
+            Action::PipelineRetry => format!("retried pipeline #{id}"),
+            Action::PipelineCancel => format!("canceled pipeline #{id}"),
+        }
+    }
 }
 
 /// Map a key on a tab to a mutation. `None` = no action for that key on that tab.
@@ -388,7 +407,8 @@ pub trait Backend: Send + Sync {
     /// One page of rows, 1-indexed. A short page means the last one.
     fn list(&self, tab: Tab, page: u32) -> anyhow::Result<Vec<Row>>;
 
-    fn act(&self, _action: Action, _id: &str) -> anyhow::Result<()> {
+    /// Run a mutation; returns what the CLI told the user (empty for raw API calls).
+    fn act(&self, _action: Action, _id: &str) -> anyhow::Result<String> {
         anyhow::bail!("action not supported by this backend")
     }
 
@@ -899,7 +919,15 @@ pub(crate) fn run(cmd: &str, args: &[&str]) -> anyhow::Result<String> {
             .output()
             .with_context(|| format!("failed to run `{cmd}` — is it installed and on PATH?"))?;
         if !out.status.success() {
-            bail!("`{cmd}` failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+            // glab reports some refusals on stdout and exits non-zero with an empty
+            // stderr (e.g. `mr merge` on a failed pipeline: "Cannot perform merge action").
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let reason = [stderr.trim(), stdout.trim()].into_iter().find(|s| !s.is_empty());
+            match reason {
+                Some(reason) => bail!("`{cmd}` failed: {reason}"),
+                None => bail!("`{cmd}` failed: {}", out.status),
+            }
         }
         anyhow::Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     })();
@@ -1353,6 +1381,10 @@ github.com
     #[test]
     fn action_label_includes_id() {
         assert_eq!(Action::MrMerge.label("123"), "Merge MR !123?");
+        // The CLI's own verdict wins over the generic line; its trailing URL doesn't.
+        assert_eq!(Action::MrMerge.outcome("12", "✓ Merged!\nhttps://gitlab.com/o/r/-/merge_requests/12\n"), "✓ Merged!");
+        assert_eq!(Action::MrMerge.outcome("12", "! Merge status: checking\n"), "! Merge status: checking");
+        assert_eq!(Action::MrMerge.outcome("12", ""), "merged MR !12");
         assert_eq!(Action::IssueClose.label("7"), "Close issue #7?");
     }
 }

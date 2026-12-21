@@ -899,12 +899,15 @@ impl App {
                     }
                 }
             }
-            Msg::Acted { tab, result } => {
+            Msg::Acted { tab, action, id, result } => {
                 let i = Self::index_of(tab);
                 self.tabs[i].loading = false;
                 match result {
-                    Ok(()) => {
+                    Ok(out) => {
                         self.tabs[i].error = None;
+                        // Say what happened: without it a merge that left the MR
+                        // open looks exactly like one that did nothing.
+                        self.flash = Some(action.outcome(&id, &out));
                         if i == self.active {
                             self.refresh_active();
                         }
@@ -1189,6 +1192,32 @@ impl App {
             return;
         }
 
+        // Repo picker (fuzzy-find remote repos) sits on top of whatever it was
+        // opened over and owns all keys while open; Esc returns to that view.
+        if self.repo_picker.is_some() {
+            self.handle_picker_key(key);
+            return;
+        }
+
+        // `P` switches repo from every view, except where it's a typed letter.
+        // The startup host picker must be answered first: it picks the backend
+        // whose repos the picker lists.
+        if key.code == KeyCode::Char('P') && !self.typing_text() && (self.host_picker.is_none() || self.has_repo()) {
+            // Close the small modals so the picker is the one on top; the stacked
+            // views (detail, diff, jobs, log) stay until a repo is chosen.
+            self.show_help = false;
+            self.show_cmdlog = false;
+            self.host_picker = None;
+            if self.theme_picker.take().is_some() {
+                crate::ui::set_theme(self.theme_idx); // as Esc: revert the live preview
+            }
+            if self.tab_manager.take().is_some() {
+                self.save_config(); // as closing it: the layout is committed
+            }
+            self.open_repo_picker();
+            return;
+        }
+
         // The command-log inspector (opened with `x` from the list) closes on x/q/Esc
         // and holds otherwise so it can be read.
         if self.show_cmdlog {
@@ -1228,12 +1257,6 @@ impl App {
         // Host picker: nothing else exists until it's answered, so it goes first.
         if self.host_picker.is_some() {
             self.handle_host_key(key);
-            return;
-        }
-
-        // Repo picker (fuzzy-find remote repos) owns all keys while open.
-        if self.repo_picker.is_some() {
-            self.handle_picker_key(key);
             return;
         }
 
@@ -1287,7 +1310,7 @@ impl App {
             return;
         }
 
-        // 3. Global keys.
+        // 3. Global keys (`P` is handled above, for every view).
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => self.tabs[self.active].filter = None,
@@ -1308,7 +1331,6 @@ impl App {
                 self.help_scroll = 0;
             }
             KeyCode::Char('R') => self.refresh_active(),
-            KeyCode::Char('P') => self.open_repo_picker(),
             KeyCode::Char('o') => self.open_selected(),
             KeyCode::Char('v') => self.open_diff(),
             KeyCode::Char('n') => self.open_new_item(),
@@ -1325,6 +1347,15 @@ impl App {
             KeyCode::Char(c) => self.handle_action_key(c),
             _ => {}
         }
+    }
+
+    /// Whether keys are going into a text field, where `P` is a letter, not a command.
+    fn typing_text(&self) -> bool {
+        self.repo_picker.is_some()
+            || self.new_item.is_some()
+            || self.searching
+            || self.log_view.as_ref().is_some_and(|lv| lv.searching)
+            || self.diff.as_ref().is_some_and(|dv| dv.goto_input.is_some())
     }
 
     fn handle_action_key(&mut self, c: char) {
@@ -2144,14 +2175,23 @@ mod tests {
     fn apply_acted_ok_refreshes_and_clears_error() {
         let mut a = app();
         a.tabs[0].error = Some("old".into());
-        a.apply(Msg::Acted { tab: Tab::Issues, result: Ok(()) });
+        a.apply(Msg::Acted { tab: Tab::Issues, action: Action::IssueClose, id: "7".into(), result: Ok(String::new()) });
         assert!(a.tabs[0].error.is_none());
+        assert_eq!(a.flash.as_deref(), Some("closed issue #7"));
+    }
+
+    #[test]
+    fn apply_acted_ok_flashes_what_the_cli_said() {
+        let mut a = app();
+        let out = "! Merge status: checking\nhttps://gitlab.com/o/r/-/merge_requests/12\n";
+        a.apply(Msg::Acted { tab: Tab::MergeRequests, action: Action::MrMerge, id: "12".into(), result: Ok(out.into()) });
+        assert_eq!(a.flash.as_deref(), Some("! Merge status: checking"));
     }
 
     #[test]
     fn apply_acted_err_sets_error() {
         let mut a = app();
-        a.apply(Msg::Acted { tab: Tab::Issues, result: Err("nope".into()) });
+        a.apply(Msg::Acted { tab: Tab::Issues, action: Action::IssueClose, id: "7".into(), result: Err("nope".into()) });
         assert_eq!(a.tabs[0].error.as_deref(), Some("nope"));
     }
 
@@ -3075,6 +3115,76 @@ mod tests {
         assert!(!a.show_cmdlog);
         a.handle_key(KeyEvent::from(KeyCode::Esc));
         assert!(a.repo_picker.is_none());
+    }
+
+    #[test]
+    fn p_opens_repo_picker_over_every_view() {
+        // Stacked views: the picker opens on top, Esc goes back to the view.
+        let mut a = app();
+        a.active = 1; // MergeRequests
+        a.tabs[1].rows = vec![Row { id: "12".into(), ..row(&["12"]) }];
+        a.tabs[1].table_state.select(Some(0));
+        a.handle_key(KeyEvent::from(KeyCode::Enter)); // detail
+        a.handle_key(KeyEvent::from(KeyCode::Char('v'))); // diff on top
+        a.handle_key(KeyEvent::from(KeyCode::Char('P')));
+        assert!(a.repo_picker.is_some(), "P over a diff");
+        a.handle_key(KeyEvent::from(KeyCode::Char('j'))); // typed, not a diff scroll
+        assert_eq!(a.repo_picker.as_ref().unwrap().filter, "j");
+        a.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(a.repo_picker.is_none() && a.diff.is_some() && a.detail.is_some());
+
+        let mut a = app();
+        a.open_jobs_for("5".into(), "p".into());
+        a.open_log("9".into(), "build".into());
+        a.handle_key(KeyEvent::from(KeyCode::Char('P')));
+        assert!(a.repo_picker.is_some(), "P over a job log");
+
+        // Small modals close so the picker is the one on top.
+        for open in [
+            (|a: &mut App| a.show_help = true) as fn(&mut App),
+            |a| a.show_cmdlog = true,
+            |a| a.theme_picker = Some(0),
+            |a| a.tab_manager = Some(0),
+            |a| a.host_picker = Some(HostPick::Service(0)),
+        ] {
+            let mut a = app();
+            open(&mut a);
+            a.handle_key(KeyEvent::from(KeyCode::Char('P')));
+            assert!(a.repo_picker.is_some());
+            assert!(!a.show_help && !a.show_cmdlog);
+            assert!(a.theme_picker.is_none() && a.tab_manager.is_none() && a.host_picker.is_none());
+        }
+    }
+
+    #[test]
+    fn p_is_a_letter_where_text_is_typed() {
+        let mut a = app();
+        a.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        a.handle_key(KeyEvent::from(KeyCode::Char('P')));
+        assert!(a.repo_picker.is_none());
+        assert_eq!(a.search().map(String::as_str), Some("P"));
+
+        let mut a = app();
+        a.open_log("9".into(), "build".into());
+        a.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        a.handle_key(KeyEvent::from(KeyCode::Char('P')));
+        assert!(a.repo_picker.is_none());
+        assert_eq!(a.log_view.as_ref().unwrap().search, "P");
+
+        let mut a = app();
+        a.handle_key(KeyEvent::from(KeyCode::Char('P')));
+        a.handle_key(KeyEvent::from(KeyCode::Char('P'))); // into the picker's own filter
+        assert_eq!(a.repo_picker.as_ref().unwrap().filter, "P");
+    }
+
+    #[test]
+    fn p_waits_for_the_startup_host_picker() {
+        let mut a = app();
+        a.repo.clear(); // started outside a repo: the host isn't chosen yet
+        a.host_picker = Some(HostPick::Service(0));
+        a.handle_key(KeyEvent::from(KeyCode::Char('P')));
+        assert!(a.repo_picker.is_none());
+        assert!(a.host_picker.is_some());
     }
 
     #[test]
